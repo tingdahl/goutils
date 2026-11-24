@@ -44,6 +44,7 @@ const (
 	EnvSMTPTLSMode         = "SMTP_TLS_MODE"
 	EnvSMTPAuthMethod      = "SMTP_AUTH_METHOD"
 	EnvSMTPHelo            = "SMTP_HELO"
+	EnvLocalStorageDir     = "LOCAL_STORAGE_DIR"
 
 	DefaultEnvironment = "dev"
 	DefaultPort        = "8080"
@@ -304,6 +305,11 @@ func (c *ConfigManager) GetSMTPHelo() string {
 	return c.GetConfigString(EnvSMTPHelo)
 }
 
+// GetLocalStorageDir returns LOCAL_STORAGE_DIR.
+func (c *ConfigManager) GetLocalStorageDir() string {
+	return c.GetConfigString(EnvLocalStorageDir)
+}
+
 // Package-level helper functions delegating to default singleton
 
 // GetEnvironment returns the current environment from default Config.
@@ -334,4 +340,9 @@ func GetEmailOverrideTo() string {
 // GetEmailProvider returns the email provider from default Config.
 func GetEmailProvider() string {
 	return Config().GetEmailProvider()
+}
+
+// GetLocalStorageDir returns the local storage base directory from default Config.
+func GetLocalStorageDir() string {
+	return Config().GetLocalStorageDir()
 }

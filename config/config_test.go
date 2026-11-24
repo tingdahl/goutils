@@ -307,6 +307,16 @@ func TestConfigManager_AllGetters(t *testing.T) {
 	if cmSMTP.GetSMTPHelo() != "app.example.com" {
 		t.Errorf("GetSMTPHelo() = %q, want 'app.example.com'", cmSMTP.GetSMTPHelo())
 	}
+
+	cmLocal := NewConfigManager(func(k string) string {
+		if k == EnvLocalStorageDir {
+			return "/var/lib/kvittoburken/data"
+		}
+		return ""
+	})
+	if cmLocal.GetLocalStorageDir() != "/var/lib/kvittoburken/data" {
+		t.Errorf("GetLocalStorageDir() = %q, want '/var/lib/kvittoburken/data'", cmLocal.GetLocalStorageDir())
+	}
 }
 
 func TestDefaultConfig(t *testing.T) {
@@ -342,5 +352,10 @@ func TestDefaultConfig(t *testing.T) {
 	t.Setenv(EnvEmailProvider, "smtp")
 	if GetEmailProvider() != "smtp" {
 		t.Errorf("GetEmailProvider() = %q, want 'smtp'", GetEmailProvider())
+	}
+
+	t.Setenv(EnvLocalStorageDir, "/tmp/local-store")
+	if GetLocalStorageDir() != "/tmp/local-store" {
+		t.Errorf("GetLocalStorageDir() = %q, want '/tmp/local-store'", GetLocalStorageDir())
 	}
 }

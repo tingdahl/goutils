@@ -41,3 +41,42 @@ jobs:
 
       - name: Run test suite
         run: go test -v ./...
+
+      - name: Verify build-tag provider exclusions
+        run: |
+          go test -v -tags exclude_local ./storage/...
+          go test -v -tags "exclude_s3 exclude_gcs" ./storage/...
+          go test -v -tags "exclude_s3 exclude_gcs exclude_local" ./storage/...
+
+  test-cross-platform:
+    name: Cross-Platform Storage (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Vet cross-platform packages
+        run: go vet ./storage/local/... ./config/...
+
+      - name: Run ACID & storage tests (Unix/macOS)
+        if: runner.os != 'Windows'
+        run: go test -v -race ./storage/local/... ./storage/docstore/... ./config/...
+
+      - name: Run ACID & storage tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test -v ./storage/local/... ./storage/docstore/... ./config/...
+
+      - name: Verify compile-time build tags
+        run: |
+          go test -v -tags exclude_local ./storage/local/...
+          go test -v -tags "exclude_s3 exclude_gcs" ./storage/...
