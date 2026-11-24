@@ -1,4 +1,6 @@
-package email
+//go:build !exclude_scaleway
+
+package scaleway
 
 import (
 	"context"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tingdahl/goutils/config"
+	"github.com/tingdahl/goutils/email"
 )
 
 func TestNewScalewaySender(t *testing.T) {
@@ -166,11 +169,11 @@ func TestScalewaySender_Send_Success(t *testing.T) {
 		t.Fatalf("failed to create sender: %v", err)
 	}
 
-	msg := &Message{
-		From:    NewAddress("sender@verified-domain.com", "Acme Admin"),
-		To:      []Address{NewAddress("recipient1@example.com", "Bob"), NewAddress("recipient2@example.com", "")},
-		CC:      []Address{NewAddress("cc1@example.com", "Charlie")},
-		BCC:     []Address{NewAddress("bcc1@example.com", "Dave")},
+	msg := &email.Message{
+		From:    email.NewAddress("sender@verified-domain.com", "Acme Admin"),
+		To:      []email.Address{email.NewAddress("recipient1@example.com", "Bob"), email.NewAddress("recipient2@example.com", "")},
+		CC:      []email.Address{email.NewAddress("cc1@example.com", "Charlie")},
+		BCC:     []email.Address{email.NewAddress("bcc1@example.com", "Dave")},
 		Subject: "Welcome to Our Platform",
 		Text:    "Hello Bob, thanks for signing up!",
 		HTML:    "<h1>Hello Bob!</h1><p>Thanks for signing up!</p>",
@@ -226,8 +229,8 @@ func TestScalewaySender_Send_Success(t *testing.T) {
 }
 
 func TestScalewaySender_Send_WithOverride(t *testing.T) {
-	ResetGlobalOverrideTo()
-	defer ResetGlobalOverrideTo()
+	email.ResetGlobalOverrideTo()
+	defer email.ResetGlobalOverrideTo()
 
 	var capturedReq scwCreateEmailRequest
 
@@ -240,7 +243,7 @@ func TestScalewaySender_Send_WithOverride(t *testing.T) {
 	defer server.Close()
 
 	// 1. Test with global override set via SetGlobalOverrideTo
-	SetGlobalOverrideTo("blackhole@mycompany.dev")
+	email.SetGlobalOverrideTo("blackhole@mycompany.dev")
 
 	sender, err := NewScalewaySender(
 		WithSecretKey("sec-123"),
@@ -252,11 +255,11 @@ func TestScalewaySender_Send_WithOverride(t *testing.T) {
 		t.Fatalf("failed to create sender: %v", err)
 	}
 
-	msg := &Message{
-		From:    NewAddress("support@company.com", "Support"),
-		To:      []Address{NewAddress("real-client1@client.com", "Client 1"), NewAddress("real-client2@client.com", "Client 2")},
-		CC:      []Address{NewAddress("manager@company.com", "Manager")},
-		BCC:     []Address{NewAddress("audit@company.com", "Audit")},
+	msg := &email.Message{
+		From:    email.NewAddress("support@company.com", "Support"),
+		To:      []email.Address{email.NewAddress("real-client1@client.com", "Client 1"), email.NewAddress("real-client2@client.com", "Client 2")},
+		CC:      []email.Address{email.NewAddress("manager@company.com", "Manager")},
+		BCC:     []email.Address{email.NewAddress("audit@company.com", "Audit")},
 		Subject: "Real production alert",
 		Text:    "Important alert message",
 	}
@@ -326,15 +329,15 @@ func TestScalewaySender_Send_AttachmentsAndHeaders(t *testing.T) {
 	}
 
 	pdfContent := []byte("%PDF-1.4 mock pdf content")
-	replyToAddr := NewAddress("reply-here@company.com", "Support Desk")
+	replyToAddr := email.NewAddress("reply-here@company.com", "Support Desk")
 
-	msg := &Message{
-		From:    NewAddress("noreply@company.com", "No Reply"),
-		To:      []Address{NewAddress("customer@example.com", "Customer")},
+	msg := &email.Message{
+		From:    email.NewAddress("noreply@company.com", "No Reply"),
+		To:      []email.Address{email.NewAddress("customer@example.com", "Customer")},
 		ReplyTo: &replyToAddr,
 		Subject: "Your Invoice",
 		Text:    "Please find invoice attached.",
-		Attachments: []Attachment{
+		Attachments: []email.Attachment{
 			{
 				Name:    "invoice.pdf",
 				Type:    "application/pdf",
@@ -401,9 +404,9 @@ func TestScalewaySender_Send_APIError(t *testing.T) {
 		t.Fatalf("failed to create sender: %v", err)
 	}
 
-	msg := &Message{
-		From:    NewAddress("unverified@domain.com", "Test"),
-		To:      []Address{NewAddress("to@example.com", "To")},
+	msg := &email.Message{
+		From:    email.NewAddress("unverified@domain.com", "Test"),
+		To:      []email.Address{email.NewAddress("to@example.com", "To")},
 		Subject: "Test",
 		Text:    "Body",
 	}
@@ -445,9 +448,9 @@ func TestScalewaySender_Send_ContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately
 
-	msg := &Message{
-		From:    NewAddress("from@example.com", "From"),
-		To:      []Address{NewAddress("to@example.com", "To")},
+	msg := &email.Message{
+		From:    email.NewAddress("from@example.com", "From"),
+		To:      []email.Address{email.NewAddress("to@example.com", "To")},
 		Subject: "Test",
 		Text:    "Body",
 	}
@@ -467,30 +470,33 @@ func TestScalewaySender_Send_NilMessage(t *testing.T) {
 		t.Fatalf("failed to create sender: %v", err)
 	}
 
-	if err := sender.Send(context.Background(), nil); !errors.Is(err, ErrNilMessage) {
+	if err := sender.Send(context.Background(), nil); !errors.Is(err, email.ErrNilMessage) {
 		t.Errorf("expected ErrNilMessage, got %v", err)
 	}
 }
 
 func TestDefaultSender_LazyInitialization(t *testing.T) {
 	// Clear any existing default sender
-	SetDefaultSender(nil)
+	email.SetDefaultSender(nil)
+	defer email.SetDefaultSender(nil)
+
+	t.Setenv(config.EnvEmailProvider, ProviderName)
 
 	// In an environment without SCW credentials, DefaultSender returns an error
 	os.Unsetenv(config.EnvSCWSecretKey)
 	os.Unsetenv(config.EnvSCWProjectID)
 	os.Unsetenv(config.EnvSCWDefaultProjectID)
 
-	_, err := DefaultSender()
+	_, err := email.DefaultSender()
 	if err == nil {
 		t.Error("expected error initializing DefaultSender without credentials")
 	}
 
 	// Set mock default sender
-	mock := NewMockSender()
-	SetDefaultSender(mock)
+	mock := email.NewMockSender()
+	email.SetDefaultSender(mock)
 
-	ds, err := DefaultSender()
+	ds, err := email.DefaultSender()
 	if err != nil {
 		t.Fatalf("DefaultSender returned error: %v", err)
 	}

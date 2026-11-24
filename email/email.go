@@ -8,7 +8,9 @@ import (
 	"mime"
 	"net/mail"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 
@@ -367,8 +369,8 @@ func SetDefaultSender(s Sender) {
 	defaultSender = s
 }
 
-// DefaultSender returns the package-level default Sender, or initializes a ScalewaySender
-// from configuration if none was explicitly set.
+// DefaultSender returns the package-level default Sender, or initializes one via
+// InitFromEnv if none was explicitly set.
 func DefaultSender() (Sender, error) {
 	defaultSenderMu.RLock()
 	s := defaultSender
@@ -377,18 +379,98 @@ func DefaultSender() (Sender, error) {
 		return s, nil
 	}
 
-	defaultSenderMu.Lock()
-	defer defaultSenderMu.Unlock()
-	if defaultSender != nil {
-		return defaultSender, nil
+	if err := InitFromEnv(); err != nil {
+		return nil, fmt.Errorf("email: failed to initialize default sender: %w", err)
 	}
 
-	sender, err := NewScalewaySender()
-	if err != nil {
-		return nil, fmt.Errorf("email: failed to initialize default scaleway sender: %w", err)
+	defaultSenderMu.RLock()
+	s = defaultSender
+	defaultSenderMu.RUnlock()
+	if s == nil {
+		return nil, errors.New("email: driver initialized without setting default sender")
 	}
-	defaultSender = sender
-	return defaultSender, nil
+	return s, nil
+}
+
+// DriverInit is the function signature for email driver initializers.
+type DriverInit func() error
+
+var (
+	driversMu         sync.RWMutex
+	registeredDrivers = make(map[string]DriverInit)
+)
+
+// RegisterDriver registers an email driver by name (case-insensitive).
+func RegisterDriver(name string, initFn DriverInit) {
+	driversMu.Lock()
+	defer driversMu.Unlock()
+	registeredDrivers[strings.ToLower(strings.TrimSpace(name))] = initFn
+}
+
+// GetDriver returns the registered DriverInit for the given name if present.
+func GetDriver(name string) (DriverInit, bool) {
+	driversMu.RLock()
+	defer driversMu.RUnlock()
+	fn, ok := registeredDrivers[strings.ToLower(strings.TrimSpace(name))]
+	return fn, ok
+}
+
+// AvailableDrivers returns a sorted list of registered email driver names.
+func AvailableDrivers() []string {
+	driversMu.RLock()
+	defer driversMu.RUnlock()
+	var names []string
+	for name := range registeredDrivers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// InitDriver initializes the specified email driver by name.
+func InitDriver(name string) error {
+	fn, ok := GetDriver(name)
+	if !ok {
+		return fmt.Errorf("email driver %q is not compiled into this binary (available in this build: %v)", name, AvailableDrivers())
+	}
+	return fn()
+}
+
+// InitFromEnv initializes the email driver specified by EMAIL_PROVIDER.
+// If EMAIL_PROVIDER is unset and only one distinct driver is compiled into the binary, it defaults to it.
+func InitFromEnv() error {
+	drivers := AvailableDrivers()
+	if len(drivers) == 0 {
+		return errors.New("no email driver compiled into this binary")
+	}
+
+	providerName := strings.TrimSpace(config.GetEmailProvider())
+	if providerName == "" {
+		if len(drivers) == 1 {
+			providerName = drivers[0]
+		} else {
+			driversMu.RLock()
+			var firstFn DriverInit
+			same := true
+			for _, fn := range registeredDrivers {
+				if firstFn == nil {
+					firstFn = fn
+				} else if reflect.ValueOf(firstFn).Pointer() != reflect.ValueOf(fn).Pointer() {
+					same = false
+					break
+				}
+			}
+			driversMu.RUnlock()
+
+			if same && len(drivers) > 0 {
+				providerName = drivers[0]
+			} else {
+				return fmt.Errorf("email driver must be configured via %s (available drivers in this build: %v)", config.EnvEmailProvider, drivers)
+			}
+		}
+	}
+
+	return InitDriver(providerName)
 }
 
 // Send dispatches an email message using the package-level default Sender.

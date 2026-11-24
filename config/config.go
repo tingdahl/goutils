@@ -36,6 +36,14 @@ const (
 	EnvSCWSecretKey        = "SCW_SECRET_KEY"
 	EnvSCWOrganizationID   = "SCW_DEFAULT_ORGANIZATION_ID"
 	EnvEmailOverrideTo     = "EMAIL_OVERRIDE_TO"
+	EnvEmailProvider       = "EMAIL_PROVIDER"
+	EnvSMTPHost            = "SMTP_HOST"
+	EnvSMTPPort            = "SMTP_PORT"
+	EnvSMTPUsername        = "SMTP_USERNAME"
+	EnvSMTPPassword        = "SMTP_PASSWORD"
+	EnvSMTPTLSMode         = "SMTP_TLS_MODE"
+	EnvSMTPAuthMethod      = "SMTP_AUTH_METHOD"
+	EnvSMTPHelo            = "SMTP_HELO"
 
 	DefaultEnvironment = "dev"
 	DefaultPort        = "8080"
@@ -256,6 +264,46 @@ func (c *ConfigManager) GetEmailOverrideTo() string {
 	return c.GetConfigString(EnvEmailOverrideTo)
 }
 
+// GetEmailProvider returns EMAIL_PROVIDER.
+func (c *ConfigManager) GetEmailProvider() string {
+	return c.GetConfigString(EnvEmailProvider)
+}
+
+// GetSMTPHost returns SMTP_HOST.
+func (c *ConfigManager) GetSMTPHost() string {
+	return c.GetConfigString(EnvSMTPHost)
+}
+
+// GetSMTPPort returns SMTP_PORT.
+func (c *ConfigManager) GetSMTPPort() string {
+	return c.GetConfigString(EnvSMTPPort)
+}
+
+// GetSMTPUsername returns SMTP_USERNAME.
+func (c *ConfigManager) GetSMTPUsername() string {
+	return c.GetConfigString(EnvSMTPUsername)
+}
+
+// GetSMTPPassword returns SMTP_PASSWORD.
+func (c *ConfigManager) GetSMTPPassword() string {
+	return c.GetConfigString(EnvSMTPPassword)
+}
+
+// GetSMTPTLSMode returns SMTP_TLS_MODE.
+func (c *ConfigManager) GetSMTPTLSMode() string {
+	return c.GetConfigString(EnvSMTPTLSMode)
+}
+
+// GetSMTPAuthMethod returns SMTP_AUTH_METHOD.
+func (c *ConfigManager) GetSMTPAuthMethod() string {
+	return c.GetConfigString(EnvSMTPAuthMethod)
+}
+
+// GetSMTPHelo returns SMTP_HELO.
+func (c *ConfigManager) GetSMTPHelo() string {
+	return c.GetConfigString(EnvSMTPHelo)
+}
+
 // Package-level helper functions delegating to default singleton
 
 // GetEnvironment returns the current environment from default Config.
@@ -281,4 +329,9 @@ func GetSCWRegion() string {
 // GetEmailOverrideTo returns the email override address from default Config.
 func GetEmailOverrideTo() string {
 	return Config().GetEmailOverrideTo()
+}
+
+// GetEmailProvider returns the email provider from default Config.
+func GetEmailProvider() string {
+	return Config().GetEmailProvider()
 }

@@ -270,6 +270,43 @@ func TestConfigManager_AllGetters(t *testing.T) {
 	if got := cmEmailExplicit.GetEmailOverrideTo(); got != "override@example.com" {
 		t.Errorf("GetEmailOverrideTo() explicit = %q, want 'override@example.com'", got)
 	}
+
+	// EmailProvider & SMTP getters
+	smtpData := map[string]string{
+		EnvEmailProvider:  "smtp",
+		EnvSMTPHost:       "smtp.tem.scw.cloud",
+		EnvSMTPPort:       "587",
+		EnvSMTPUsername:   "proj-id",
+		EnvSMTPPassword:   "secret-key",
+		EnvSMTPTLSMode:    "starttls",
+		EnvSMTPAuthMethod: "plain",
+		EnvSMTPHelo:       "app.example.com",
+	}
+	cmSMTP := NewConfigManager(func(k string) string { return smtpData[k] })
+	if cmSMTP.GetEmailProvider() != "smtp" {
+		t.Errorf("GetEmailProvider() = %q, want 'smtp'", cmSMTP.GetEmailProvider())
+	}
+	if cmSMTP.GetSMTPHost() != "smtp.tem.scw.cloud" {
+		t.Errorf("GetSMTPHost() = %q, want 'smtp.tem.scw.cloud'", cmSMTP.GetSMTPHost())
+	}
+	if cmSMTP.GetSMTPPort() != "587" {
+		t.Errorf("GetSMTPPort() = %q, want '587'", cmSMTP.GetSMTPPort())
+	}
+	if cmSMTP.GetSMTPUsername() != "proj-id" {
+		t.Errorf("GetSMTPUsername() = %q, want 'proj-id'", cmSMTP.GetSMTPUsername())
+	}
+	if cmSMTP.GetSMTPPassword() != "secret-key" {
+		t.Errorf("GetSMTPPassword() = %q, want 'secret-key'", cmSMTP.GetSMTPPassword())
+	}
+	if cmSMTP.GetSMTPTLSMode() != "starttls" {
+		t.Errorf("GetSMTPTLSMode() = %q, want 'starttls'", cmSMTP.GetSMTPTLSMode())
+	}
+	if cmSMTP.GetSMTPAuthMethod() != "plain" {
+		t.Errorf("GetSMTPAuthMethod() = %q, want 'plain'", cmSMTP.GetSMTPAuthMethod())
+	}
+	if cmSMTP.GetSMTPHelo() != "app.example.com" {
+		t.Errorf("GetSMTPHelo() = %q, want 'app.example.com'", cmSMTP.GetSMTPHelo())
+	}
 }
 
 func TestDefaultConfig(t *testing.T) {
@@ -300,5 +337,10 @@ func TestDefaultConfig(t *testing.T) {
 	defer os.Unsetenv(EnvEmailOverrideTo)
 	if GetEmailOverrideTo() != "test-override@example.com" {
 		t.Errorf("GetEmailOverrideTo() = %q, want 'test-override@example.com'", GetEmailOverrideTo())
+	}
+
+	t.Setenv(EnvEmailProvider, "smtp")
+	if GetEmailProvider() != "smtp" {
+		t.Errorf("GetEmailProvider() = %q, want 'smtp'", GetEmailProvider())
 	}
 }

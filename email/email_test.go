@@ -493,3 +493,82 @@ func TestMockSender(t *testing.T) {
 		t.Errorf("expected nil LastSentMessage after reset")
 	}
 }
+
+func TestEmailDriverRegistry(t *testing.T) {
+	driversMu.Lock()
+	savedDrivers := registeredDrivers
+	registeredDrivers = make(map[string]DriverInit)
+	driversMu.Unlock()
+	defer func() {
+		driversMu.Lock()
+		registeredDrivers = savedDrivers
+		driversMu.Unlock()
+		SetDefaultSender(nil)
+	}()
+
+	SetDefaultSender(nil)
+
+	// No drivers registered
+	if len(AvailableDrivers()) != 0 {
+		t.Fatalf("expected 0 drivers, got %d", len(AvailableDrivers()))
+	}
+	if err := InitDriver("nonexistent"); err == nil {
+		t.Fatal("expected error initializing nonexistent driver")
+	}
+	if err := InitFromEnv(); err == nil {
+		t.Fatal("expected error from InitFromEnv with no drivers")
+	}
+	if _, err := DefaultSender(); err == nil {
+		t.Fatal("expected error from DefaultSender with no drivers")
+	}
+
+	// Register single driver
+	mock := NewMockSender()
+	var initCalled bool
+	RegisterDriver("mock", func() error {
+		initCalled = true
+		SetDefaultSender(mock)
+		return nil
+	})
+
+	if _, ok := GetDriver("MOCK"); !ok {
+		t.Fatal("expected case-insensitive driver lookup to succeed")
+	}
+
+	drivers := AvailableDrivers()
+	if len(drivers) != 1 || drivers[0] != "mock" {
+		t.Fatalf("expected [mock], got %v", drivers)
+	}
+
+	// Single driver auto-default when EMAIL_PROVIDER is unset
+	t.Setenv(config.EnvEmailProvider, "")
+	initCalled = false
+	SetDefaultSender(nil)
+	s, err := DefaultSender()
+	if err != nil {
+		t.Fatalf("DefaultSender failed for single driver: %v", err)
+	}
+	if !initCalled || s != mock {
+		t.Fatal("expected single driver to be auto-initialized by DefaultSender")
+	}
+
+	// Register second distinct driver -> ambiguous without EMAIL_PROVIDER
+	RegisterDriver("secondary", func() error {
+		SetDefaultSender(NewMockSender())
+		return nil
+	})
+	SetDefaultSender(nil)
+	if err := InitFromEnv(); err == nil {
+		t.Fatal("expected error when multiple drivers available without EMAIL_PROVIDER")
+	}
+
+	// Selected via EMAIL_PROVIDER
+	t.Setenv(config.EnvEmailProvider, "mock")
+	initCalled = false
+	if err := InitFromEnv(); err != nil {
+		t.Fatalf("InitFromEnv failed with EMAIL_PROVIDER: %v", err)
+	}
+	if !initCalled {
+		t.Fatal("expected mock driver to be initialized")
+	}
+}

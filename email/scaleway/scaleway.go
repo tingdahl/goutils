@@ -1,4 +1,6 @@
-package email
+//go:build !exclude_scaleway
+
+package scaleway
 
 import (
 	"bytes"
@@ -14,12 +16,29 @@ import (
 	"time"
 
 	"github.com/tingdahl/goutils/config"
+	"github.com/tingdahl/goutils/email"
 )
 
 const (
+	ProviderName = "scaleway"
+
 	defaultScalewayBaseURL = "https://api.scaleway.com"
 	defaultScalewayTimeout = 30 * time.Second
 )
+
+func init() {
+	email.RegisterDriver(ProviderName, Init)
+}
+
+// Init creates a ScalewaySender from environment/config and sets it as the default email.Sender.
+func Init() error {
+	sender, err := NewScalewaySender()
+	if err != nil {
+		return err
+	}
+	email.SetDefaultSender(sender)
+	return nil
+}
 
 // ScalewaySender implements Sender using Scaleway's Transactional Email (TEM) REST API.
 type ScalewaySender struct {
@@ -184,15 +203,15 @@ type scwErrorResponse struct {
 }
 
 // Send sends an email message via Scaleway's Transactional Email API.
-func (s *ScalewaySender) Send(ctx context.Context, msg *Message) error {
+func (s *ScalewaySender) Send(ctx context.Context, msg *email.Message) error {
 	if msg == nil {
-		return ErrNilMessage
+		return email.ErrNilMessage
 	}
 
 	// Determine override address: instance setting takes precedence over global setting.
 	override := s.overrideTo
 	if override == "" {
-		override = GetGlobalOverrideTo()
+		override = email.GetGlobalOverrideTo()
 	}
 
 	// Apply override if configured: drops all CC and BCC, replaces To with override address.
