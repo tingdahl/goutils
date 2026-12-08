@@ -324,10 +324,10 @@ func (s *mockSMTPServer) handleConn(conn net.Conn) {
 			writeLine("250 2.0.0 Ok: queued")
 
 		case upper == "QUIT":
-			writeLine("221 2.0.0 Bye")
 			s.mu.Lock()
 			s.transactions = append(s.transactions, tx)
 			s.mu.Unlock()
+			writeLine("221 2.0.0 Bye")
 			return
 
 		default:
