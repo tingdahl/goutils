@@ -356,3 +356,54 @@ func TestUsersClient_VerifyOnMiss_MultiPod(t *testing.T) {
 		t.Fatalf("expected nil for non-existent user, got: %+v", nonExistent)
 	}
 }
+
+func TestUsersClient_GetUserByIDFresh_MultiPodMutation(t *testing.T) {
+	ResetForTesting()
+	mockStore := storage.NewMockStorageClient()
+	if err := Init(mockStore, docstore.WithRevisionPolicy(docstore.CheckInterval(5*time.Minute))); err != nil {
+		t.Fatalf("failed to init users repo: %v", err)
+	}
+	ctx := context.Background()
+
+	pod1Uc, err := GetUsersClient(ctx)
+	if err != nil {
+		t.Fatalf("failed to get pod1 users client: %v", err)
+	}
+	if _, err := pod1Uc.AddUserWithIdentity(ctx, "member@example.com", "u-mut", "Member", "google", "sub-mut"); err != nil {
+		t.Fatalf("pod1 failed to add user: %v", err)
+	}
+
+	// Pod 2 caches u-mut before role/T&C mutations occur on Pod 1.
+	pod2Doc := &UsersClient{}
+	pod2Doc.Document = docstore.Document{
+		Client:               pod2Doc,
+		Storage:              mockStore,
+		ObjectName:           DefaultUsersDocumentName,
+		ProtoMsg:             &pod2Doc.users,
+		SupportedSchemaMinor: SchemaMinor,
+	}
+	if err := pod2Doc.DoLoad(); err != nil {
+		t.Fatalf("pod2 failed to load document: %v", err)
+	}
+	pod2Doc.SetRevisionPolicy(docstore.CheckInterval(5 * time.Minute))
+
+	// Pod 1 mutates an existing user (role + T&C version).
+	if err := pod1Uc.SetUserTenantRole(ctx, "u-mut", 1001, 2); err != nil {
+		t.Fatalf("pod1 failed to set tenant role: %v", err)
+	}
+	if _, err := pod1Uc.SetTCAccepted(ctx, "u-mut", "2026-12-01"); err != nil {
+		t.Fatalf("pod1 failed to set tc accepted: %v", err)
+	}
+
+	// Regular GetUserByID returns cached stale copy within the 5m interval.
+	stale := pod2Doc.GetUserByID("u-mut")
+	if stale == nil || len(stale.TenantRoles) != 0 {
+		t.Fatalf("expected stale cached user without roles before fresh check, got: %+v", stale)
+	}
+
+	// GetUserByIDFresh must detect the new revision and return updated roles & T&C.
+	fresh := pod2Doc.GetUserByIDFresh(ctx, "u-mut")
+	if fresh == nil || fresh.TenantRoles[1001] != 2 || fresh.TcAcceptedVersion != "2026-12-01" {
+		t.Fatalf("expected GetUserByIDFresh to reflect role & T&C updates, got: %+v", fresh)
+	}
+}

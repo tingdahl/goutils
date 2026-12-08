@@ -10,6 +10,7 @@ import (
 	"github.com/tingdahl/goutils/auth"
 	"github.com/tingdahl/goutils/invitations"
 	"github.com/tingdahl/goutils/storage"
+	"github.com/tingdahl/goutils/storage/docstore"
 )
 
 func setupTest(t *testing.T) storage.StorageClient {
@@ -240,5 +241,49 @@ func TestInvitations_URLHelpers(t *testing.T) {
 	}
 	if fragClean != "https://example.com/console.html" {
 		t.Errorf("expected clean URL without fragment invite, got %s", fragClean)
+	}
+}
+
+func TestInvitations_VerifyOnMiss_MultiPod(t *testing.T) {
+	store := setupTest(t)
+	ctx := context.Background()
+
+	// Pod 1 & Pod 2 both pre-warm their caches with a 5m interval.
+	pod1Client, err := invitations.GetInvitationsClient(ctx, 1001)
+	if err != nil {
+		t.Fatalf("pod1 failed to get client: %v", err)
+	}
+	// Trigger initial empty load on Pod 1 and simulate a separate Pod 2 client holding stale state.
+	pod1Inv, err := pod1Client.Create(ctx, "seed@example.com", "admin", 0, time.Hour)
+	if err != nil {
+		t.Fatalf("pod1 failed to create seed invite: %v", err)
+	}
+
+	// Re-init repository to simulate a second pod that loads revision 1, then Pod 1 creates revision 2 directly in storage.
+	invitations.ResetForTesting()
+	if err := invitations.Init(store, "tenants", docstore.WithRevisionPolicy(docstore.CheckInterval(5*time.Minute))); err != nil {
+		t.Fatalf("pod2 failed to init invitations: %v", err)
+	}
+	pod2Client, err := invitations.GetInvitationsClient(ctx, 1001)
+	if err != nil {
+		t.Fatalf("pod2 failed to get client: %v", err)
+	}
+	if _, err := pod2Client.Get(ctx, pod1Inv.Id); err != nil {
+		t.Fatalf("pod2 expected to see seed invite: %v", err)
+	}
+
+	// Pod 1 writes a brand-new invite directly on its client instance (advancing remote storage revision).
+	inv2, err := pod1Client.Create(ctx, "new@example.com", "admin", 0, time.Hour)
+	if err != nil {
+		t.Fatalf("pod1 failed to create second invite: %v", err)
+	}
+
+	// Pod 2 must see inv2 immediately on Get() despite its 5m check interval via verify-on-miss.
+	got, err := pod2Client.Get(ctx, inv2.Id)
+	if err != nil {
+		t.Fatalf("pod2 failed to find inv2 via verify-on-miss: %v", err)
+	}
+	if got.Email != "new@example.com" {
+		t.Fatalf("unexpected email from pod2: %s", got.Email)
 	}
 }

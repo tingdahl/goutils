@@ -193,10 +193,26 @@ func (c *InvitationsClient) List(ctx context.Context) ([]*InvitationProto, error
 }
 
 // Get returns an unexpired pending invitation by id, or ErrInvitationNotFound.
+// If the invitation is not found in memory, it checks whether storage has a newer revision
+// (e.g. written by another replica) and re-checks before returning ErrInvitationNotFound.
 func (c *InvitationsClient) Get(ctx context.Context, invitationID string) (*InvitationProto, error) {
 	if strings.TrimSpace(invitationID) == "" {
 		return nil, ErrInvitationNotFound
 	}
+	inv, err := c.getInMemory(ctx, invitationID)
+	if err == nil && inv != nil {
+		return inv, nil
+	}
+	if !errors.Is(err, ErrInvitationNotFound) {
+		return nil, err
+	}
+	if reloaded, _ := c.CheckAndReload(ctx); reloaded {
+		return c.getInMemory(ctx, invitationID)
+	}
+	return nil, ErrInvitationNotFound
+}
+
+func (c *InvitationsClient) getInMemory(ctx context.Context, invitationID string) (*InvitationProto, error) {
 	list, err := c.List(ctx)
 	if err != nil {
 		return nil, err

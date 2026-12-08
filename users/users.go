@@ -164,6 +164,16 @@ func (u *UsersClient) GetUserByID(id string) *UserProtoRow {
 	return nil
 }
 
+// GetUserByIDFresh validates the local revision against storage (singleflight-coalesced HEAD check)
+// before looking up the user by ID, ensuring cross-replica read-after-write consistency for role/T&C mutations.
+func (u *UsersClient) GetUserByIDFresh(ctx context.Context, id string) *UserProtoRow {
+	if id == "" {
+		return nil
+	}
+	_ = u.EnsureFresh(ctx, docstore.WithForceCheck())
+	return u.getUserByIDInMemory(id)
+}
+
 func (u *UsersClient) getUserByIDInMemory(id string) *UserProtoRow {
 	u.Rwlock.RLock()
 	defer u.Rwlock.RUnlock()
