@@ -106,7 +106,7 @@ func CORSMiddleware(opts CORSOptions) func(http.Handler) http.Handler {
 					originAllowed = true
 					allowCreds = false
 				} else {
-					originAllowed, allowCreds = checkAllowedOrigin(origin, r.Host, opts)
+					originAllowed, allowCreds = checkAllowedOriginForRequest(origin, r.Host, r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", opts)
 				}
 
 				if originAllowed {
@@ -118,7 +118,7 @@ func CORSMiddleware(opts CORSOptions) func(http.Handler) http.Handler {
 					}
 					w.Header().Set("Access-Control-Allow-Methods", methodsHeader)
 					w.Header().Set("Access-Control-Allow-Headers", headersHeader)
-					w.Header().Set("Vary", "Origin")
+					AppendHeaderToken(w.Header(), "Vary", "Origin")
 				}
 			}
 
@@ -137,6 +137,10 @@ func CORSMiddleware(opts CORSOptions) func(http.Handler) http.Handler {
 }
 
 func checkAllowedOrigin(origin string, reqHost string, opts CORSOptions) (bool, bool) {
+	return checkAllowedOriginForRequest(origin, reqHost, false, opts)
+}
+
+func checkAllowedOriginForRequest(origin string, reqHost string, isHTTPS bool, opts CORSOptions) (bool, bool) {
 	for _, o := range opts.AllowedOrigins {
 		trimmed := strings.TrimSpace(o)
 		if trimmed == "*" {
@@ -162,19 +166,47 @@ func checkAllowedOrigin(origin string, reqHost string, opts CORSOptions) (bool, 
 
 	// Check APP_DOMAIN
 	if appDomain := config.Config().GetAppDomain(); appDomain != "" {
-		if origin == "https://"+appDomain || origin == "http://"+appDomain {
+		if origin == "https://"+appDomain || (!isHTTPS && origin == "http://"+appDomain) {
 			return true, opts.AllowCredentials
 		}
 	}
 
-	// Check same host origin
+	// Check same host origin with scheme matching
 	if parsed, err := url.Parse(origin); err == nil {
 		if strings.EqualFold(parsed.Host, reqHost) {
-			return true, opts.AllowCredentials
+			if isHTTPS {
+				if parsed.Scheme == "https" {
+					return true, opts.AllowCredentials
+				}
+				return false, false
+			}
+			if parsed.Scheme == "http" || parsed.Scheme == "https" {
+				return true, opts.AllowCredentials
+			}
 		}
 	}
 
 	return false, false
+}
+
+// AppendHeaderToken appends token to a comma-separated HTTP header (e.g., Access-Control-Expose-Headers, Vary)
+// if not already present (case-insensitive).
+func AppendHeaderToken(h http.Header, headerName, token string) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return
+	}
+	existing := h.Get(headerName)
+	if existing == "" {
+		h.Set(headerName, token)
+		return
+	}
+	for _, part := range strings.Split(existing, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return
+		}
+	}
+	h.Set(headerName, existing+", "+token)
 }
 
 // SecurityHeadersConfig configures defensive HTTP security headers.
@@ -287,8 +319,8 @@ func (s *staticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleanPath := filepath.Clean(path)
 	fullPath := filepath.Join(s.publicDir, cleanPath)
 
-	// Ensure path stays within public directory
-	if !strings.HasPrefix(fullPath, s.publicDir) {
+	// Ensure path stays within public directory using filepath.Rel (prevents sibling-prefix bypass)
+	if !isWithinDir(s.publicDir, fullPath) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
@@ -313,7 +345,7 @@ func (s *staticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Try serving a matching .html file for clean/extensionless URLs
 	if path != "/" && !strings.Contains(path, ".") && !strings.HasPrefix(path, "/api/") {
 		htmlPath := filepath.Join(s.publicDir, cleanPath+".html")
-		if strings.HasPrefix(htmlPath, s.publicDir) {
+		if isWithinDir(s.publicDir, htmlPath) {
 			if fi, err := os.Stat(htmlPath); err == nil && !fi.IsDir() {
 				s.serveFile(w, r, htmlPath)
 				return
@@ -434,4 +466,12 @@ func (s *staticServer) serveFile(w http.ResponseWriter, r *http.Request, filePat
 	}
 
 	http.NotFound(w, r)
+}
+
+func isWithinDir(baseDir, targetPath string) bool {
+	rel, err := filepath.Rel(baseDir, targetPath)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

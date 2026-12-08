@@ -13,6 +13,9 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// MaxTrackedVisitors caps the in-memory visitor rate-limiter map size.
+const MaxTrackedVisitors = 10000
+
 type clientVisitor struct {
 	limiter  *rate.Limiter
 	lastSeen time.Time
@@ -20,20 +23,22 @@ type clientVisitor struct {
 
 // IPRateLimiter maintains per-IP rate limiters and cleans up inactive visitors.
 type IPRateLimiter struct {
-	mu       sync.Mutex
-	visitors map[string]*clientVisitor
-	rate     rate.Limit
-	burst    int
-	stopChan chan struct{}
+	mu          sync.Mutex
+	visitors    map[string]*clientVisitor
+	rate        rate.Limit
+	burst       int
+	maxVisitors int
+	stopChan    chan struct{}
 }
 
 // NewIPRateLimiter creates a new rate limiter with the specified rate (events/sec) and burst.
 func NewIPRateLimiter(r rate.Limit, b int) *IPRateLimiter {
 	limiter := &IPRateLimiter{
-		visitors: make(map[string]*clientVisitor),
-		rate:     r,
-		burst:    b,
-		stopChan: make(chan struct{}),
+		visitors:    make(map[string]*clientVisitor),
+		rate:        r,
+		burst:       b,
+		maxVisitors: MaxTrackedVisitors,
+		stopChan:    make(chan struct{}),
 	}
 
 	// Periodically remove visitors not seen in the last 5 minutes
@@ -59,6 +64,32 @@ func (i *IPRateLimiter) getVisitor(key string) *rate.Limiter {
 
 	v, exists := i.visitors[key]
 	if !exists {
+		limit := i.maxVisitors
+		if limit <= 0 {
+			limit = MaxTrackedVisitors
+		}
+		if len(i.visitors) >= limit {
+			now := time.Now()
+			for k, existing := range i.visitors {
+				if now.Sub(existing.lastSeen) > 5*time.Minute {
+					delete(i.visitors, k)
+				}
+			}
+			for len(i.visitors) >= limit {
+				var oldestKey string
+				var oldestTime time.Time
+				for k, existing := range i.visitors {
+					if oldestKey == "" || existing.lastSeen.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = existing.lastSeen
+					}
+				}
+				if oldestKey == "" {
+					break
+				}
+				delete(i.visitors, oldestKey)
+			}
+		}
 		limiter := rate.NewLimiter(i.rate, i.burst)
 		i.visitors[key] = &clientVisitor{limiter: limiter, lastSeen: time.Now()}
 		return limiter

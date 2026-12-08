@@ -47,7 +47,39 @@ func Sign(claims any, secret string) (string, error) {
 // Verify validates an HMAC-SHA256 JWT against the provided secret, checks expiration,
 // and unmarshals the payload into claimsDst.
 func Verify(tokenStr string, secret string, claimsDst any) error {
-	if secret == "" {
+	return verify(tokenStr, []string{secret}, claimsDst, false)
+}
+
+// VerifyRequireExp validates an HMAC-SHA256 JWT against the provided secret,
+// requires a positive expiration claim, checks expiration, and unmarshals the payload into claimsDst.
+func VerifyRequireExp(tokenStr string, secret string, claimsDst any) error {
+	return verify(tokenStr, []string{secret}, claimsDst, true)
+}
+
+// VerifyWithSecrets validates an HMAC-SHA256 JWT against one or more secrets (primary first,
+// followed by optional secondary verification secrets), checks expiration, and unmarshals into claimsDst.
+func VerifyWithSecrets(tokenStr string, secrets []string, claimsDst any) error {
+	return verify(tokenStr, secrets, claimsDst, false)
+}
+
+// VerifyWithSecretsRequireExp validates an HMAC-SHA256 JWT against one or more secrets,
+// requires a positive expiration claim, checks expiration, and unmarshals into claimsDst.
+func VerifyWithSecretsRequireExp(tokenStr string, secrets []string, claimsDst any) error {
+	return verify(tokenStr, secrets, claimsDst, true)
+}
+
+func verify(tokenStr string, secrets []string, claimsDst any, requireExp bool) error {
+	var activeSecrets []string
+	for i, s := range secrets {
+		if s == "" {
+			if i == 0 {
+				return ErrMissingSecret
+			}
+			continue
+		}
+		activeSecrets = append(activeSecrets, s)
+	}
+	if len(activeSecrets) == 0 {
 		return ErrMissingSecret
 	}
 
@@ -56,13 +88,37 @@ func Verify(tokenStr string, secret string, claimsDst any) error {
 		return ErrInvalidToken
 	}
 
-	signingInput := parts[0] + "." + parts[1]
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(signingInput))
-	expectedSig := mac.Sum(nil)
-
 	actualSig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil || !hmac.Equal(expectedSig, actualSig) {
+	if err != nil {
+		return ErrInvalidToken
+	}
+
+	signingInput := []byte(parts[0] + "." + parts[1])
+	sigValid := false
+	for _, secret := range activeSecrets {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(signingInput)
+		if hmac.Equal(mac.Sum(nil), actualSig) {
+			sigValid = true
+			break
+		}
+	}
+	if !sigValid {
+		return ErrInvalidToken
+	}
+
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ErrInvalidToken
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
+		return ErrInvalidToken
+	}
+	if hdr.Alg != "HS256" || (hdr.Typ != "" && hdr.Typ != "JWT") {
 		return ErrInvalidToken
 	}
 
@@ -80,7 +136,12 @@ func Verify(tokenStr string, secret string, claimsDst any) error {
 	var expCheck struct {
 		Exp int64 `json:"exp"`
 	}
-	_ = json.Unmarshal(payloadBytes, &expCheck)
+	if err := json.Unmarshal(payloadBytes, &expCheck); err != nil {
+		return ErrInvalidToken
+	}
+	if requireExp && expCheck.Exp <= 0 {
+		return ErrInvalidToken
+	}
 	if expCheck.Exp > 0 && time.Now().Unix() > expCheck.Exp {
 		return ErrTokenExpired
 	}

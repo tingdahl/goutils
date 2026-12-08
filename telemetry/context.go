@@ -45,6 +45,11 @@ var (
 
 	// ZeroPIILogging when true strictly adheres to zero-PII logging:
 	// client IP addresses are never injected into context or logged.
+	//
+	// Security note: user_id and email are intentionally preserved in structured logs when
+	// ZeroPIILogging is false (default) for authenticated user audit/support correlation
+	// (e.g., Stripe billing & incident triage). Callers operating under strict zero-PII
+	// mandates should set ZeroPIILogging = true at startup.
 	ZeroPIILogging bool
 )
 
@@ -142,7 +147,7 @@ func TraceMiddleware(next http.Handler) http.Handler {
 // GetTraceIDFromRequest extracts Trace-ID from headers, falling back to GCP standard.
 func GetTraceIDFromRequest(r *http.Request) string {
 	for _, h := range []string{HeaderTraceID, "X-Trace-ID", "X-Trace-Id", "X-Request-ID", "X-Request-Id", HeaderGCPTrace} {
-		if id := r.Header.Get(h); id != "" {
+		if id := sanitizeTelemetryHeader(r.Header.Get(h)); id != "" {
 			return id
 		}
 	}
@@ -156,13 +161,26 @@ func SetTraceIDInResponse(w http.ResponseWriter, id string) {
 
 // GetSessionIDFromRequest extracts Session-ID from headers or cookies.
 func GetSessionIDFromRequest(r *http.Request) string {
-	id := r.Header.Get(HeaderSessionID)
+	id := sanitizeTelemetryHeader(r.Header.Get(HeaderSessionID))
 	if id == "" && !ZeroCookiePolicy {
 		if cookie, err := r.Cookie(CookieSessionID); err == nil {
-			id = cookie.Value
+			id = sanitizeTelemetryHeader(cookie.Value)
 		}
 	}
 	return id
+}
+
+func sanitizeTelemetryHeader(val string) string {
+	if len(val) == 0 || len(val) > 128 {
+		return ""
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if c < 0x20 || c > 0x7e {
+			return ""
+		}
+	}
+	return val
 }
 
 // SetSessionIDInResponse sets the Session-ID header in the response.

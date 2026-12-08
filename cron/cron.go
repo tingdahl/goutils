@@ -19,6 +19,7 @@ type Task func(ctx context.Context) error
 // Registry maintains a thread-safe registry of named maintenance tasks.
 type Registry struct {
 	mu    sync.RWMutex
+	runMu sync.Mutex
 	tasks map[string]Task
 }
 
@@ -82,6 +83,13 @@ func (r *Registry) Handler(secretResolver func() string, logger *slog.Logger) ht
 			return
 		}
 
+		if !r.runMu.TryLock() {
+			logger.WarnContext(ctx, "Cron invocation rejected: previous run still in progress")
+			httputil.WriteJSONError(w, "Cron execution already in progress", http.StatusConflict)
+			return
+		}
+		defer r.runMu.Unlock()
+
 		logger.InfoContext(ctx, "Starting cron maintenance execution")
 
 		// Snapshot tasks to execute under read lock
@@ -107,7 +115,7 @@ func (r *Registry) Handler(secretResolver func() string, logger *slog.Logger) ht
 			if err := fn(ctx); err != nil {
 				logger.ErrorContext(ctx, "Cron maintenance task failed", "task", name, "error", err)
 				failedTasks = append(failedTasks, name)
-				taskErrors[name] = err.Error()
+				taskErrors[name] = "task failed"
 			} else {
 				logger.InfoContext(ctx, "Cron maintenance task completed successfully", "task", name)
 			}

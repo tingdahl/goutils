@@ -124,13 +124,40 @@ func NewS3StorageClient(opts map[string]string) (storage.StorageClient, error) {
 	}, nil
 }
 
-func (s *S3StorageClient) objectURL(object string) string {
+func validateAndEscapeObjectKey(object string) (string, error) {
+	for _, r := range object {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("s3: control characters not allowed in object key")
+		}
+	}
+	if strings.ContainsAny(object, "?#\\") {
+		return "", errors.New("s3: invalid characters in object key")
+	}
 	cleanObj := strings.TrimPrefix(object, "/")
-	return fmt.Sprintf("%s/%s/%s", s.endpoint, s.bucket, cleanObj)
+	if cleanObj == "" {
+		return "", errors.New("s3: object key cannot be empty")
+	}
+	segments := strings.Split(cleanObj, "/")
+	escaped := make([]string, len(segments))
+	for i, seg := range segments {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", errors.New("s3: invalid path segment in object key")
+		}
+		escaped[i] = url.PathEscape(seg)
+	}
+	return strings.Join(escaped, "/"), nil
+}
+
+func (s *S3StorageClient) objectURL(object string) (string, error) {
+	escapedKey, err := validateAndEscapeObjectKey(object)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s/%s/%s", s.endpoint, url.PathEscape(s.bucket), escapedKey), nil
 }
 
 func (s *S3StorageClient) bucketURL() string {
-	return fmt.Sprintf("%s/%s", s.endpoint, s.bucket)
+	return fmt.Sprintf("%s/%s", s.endpoint, url.PathEscape(s.bucket))
 }
 
 func (s *S3StorageClient) signAndDo(ctx context.Context, method, targetURL string, body []byte, headers map[string]string) (*http.Response, error) {
@@ -161,7 +188,11 @@ func (s *S3StorageClient) signAndDo(ctx context.Context, method, targetURL strin
 
 // GetCurrentRevision fetches the ETag of an object via HeadObject.
 func (s *S3StorageClient) GetCurrentRevision(ctx context.Context, object string) (string, error) {
-	resp, err := s.signAndDo(ctx, http.MethodHead, s.objectURL(object), nil, nil)
+	targetURL, err := s.objectURL(object)
+	if err != nil {
+		return "", err
+	}
+	resp, err := s.signAndDo(ctx, http.MethodHead, targetURL, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -179,6 +210,10 @@ func (s *S3StorageClient) GetCurrentRevision(ctx context.Context, object string)
 }
 
 func (s *S3StorageClient) putObject(ctx context.Context, file string, data []byte, contentType, contentEncoding, ifMatch, ifNoneMatch string) (string, error) {
+	targetURL, err := s.objectURL(file)
+	if err != nil {
+		return "", err
+	}
 	headers := make(map[string]string)
 	if contentType != "" {
 		headers["Content-Type"] = contentType
@@ -196,7 +231,7 @@ func (s *S3StorageClient) putObject(ctx context.Context, file string, data []byt
 		headers["If-None-Match"] = ifNoneMatch
 	}
 
-	resp, err := s.signAndDo(ctx, http.MethodPut, s.objectURL(file), data, headers)
+	resp, err := s.signAndDo(ctx, http.MethodPut, targetURL, data, headers)
 	if err != nil {
 		return "", err
 	}
@@ -206,7 +241,7 @@ func (s *S3StorageClient) putObject(ctx context.Context, file string, data []byt
 		return "", storage.RevisionWriteError
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return "", fmt.Errorf("s3: PutObject %s failed: status %d: %s", file, resp.StatusCode, string(b))
 	}
 
@@ -274,7 +309,11 @@ func (s *S3StorageClient) WriteObjectIfRevisionMatch(ctx context.Context, file s
 
 // ReadRawObject reads object data without Zstandard decompression.
 func (s *S3StorageClient) ReadRawObject(ctx context.Context, file string) ([]byte, string, error) {
-	resp, err := s.signAndDo(ctx, http.MethodGet, s.objectURL(file), nil, nil)
+	targetURL, err := s.objectURL(file)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := s.signAndDo(ctx, http.MethodGet, targetURL, nil, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -329,7 +368,10 @@ func (s *S3StorageClient) ReadObject(ctx context.Context, file string) ([]byte, 
 
 // GetObjectLink generates a presigned GET URL with response-content-encoding=zstd for .zst files.
 func (s *S3StorageClient) GetObjectLink(ctx context.Context, object string, duration int, IPAddress string) (string, error) {
-	targetURL := s.objectURL(object)
+	targetURL, err := s.objectURL(object)
+	if err != nil {
+		return "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", err
@@ -353,7 +395,10 @@ func (s *S3StorageClient) GetObjectLink(ctx context.Context, object string, dura
 
 // GetUploadLink generates a presigned PUT URL.
 func (s *S3StorageClient) GetUploadLink(ctx context.Context, object string, duration int, contentType string) (string, error) {
-	targetURL := s.objectURL(object)
+	targetURL, err := s.objectURL(object)
+	if err != nil {
+		return "", err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, targetURL, nil)
 	if err != nil {
 		return "", err
@@ -377,7 +422,11 @@ func (s *S3StorageClient) GetUploadLink(ctx context.Context, object string, dura
 
 // DeleteObject removes an object from S3.
 func (s *S3StorageClient) DeleteObject(ctx context.Context, object string) error {
-	resp, err := s.signAndDo(ctx, http.MethodDelete, s.objectURL(object), nil, nil)
+	targetURL, err := s.objectURL(object)
+	if err != nil {
+		return err
+	}
+	resp, err := s.signAndDo(ctx, http.MethodDelete, targetURL, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -423,12 +472,12 @@ func (s *S3StorageClient) listPage(ctx context.Context, prefix, delimiter, conti
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return nil, fmt.Errorf("s3: ListObjects failed: status %d: %s", resp.StatusCode, string(b))
 	}
 
 	var result listBucketResultXML
-	if err := xml.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := xml.NewDecoder(io.LimitReader(resp.Body, MaxReadObjectSizeBytes)).Decode(&result); err != nil {
 		return nil, fmt.Errorf("s3: failed to decode list objects XML: %w", err)
 	}
 	return &result, nil

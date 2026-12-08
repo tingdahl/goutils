@@ -1,7 +1,11 @@
 package jwt_test
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -155,5 +159,38 @@ func TestExtractClaimsUnverified(t *testing.T) {
 	}
 	if dst.Sub != "inspect-me" || dst.Role != "guest" {
 		t.Errorf("unexpected extracted claims: %+v", dst)
+	}
+}
+
+func TestVerify_AlgCheckAndDualSecretsAndRequireExp(t *testing.T) {
+	primary := "primary-secret"
+	secondary := "secondary-secret"
+
+	// Token signed with secondary secret verifies during rotation
+	claims := testClaims{Sub: "u1", Exp: time.Now().Add(time.Hour).Unix()}
+	oldTok, err := jwt.Sign(claims, secondary)
+	if err != nil {
+		t.Fatalf("Sign failed: %v", err)
+	}
+	var dst testClaims
+	if err := jwt.VerifyWithSecrets(oldTok, []string{primary, secondary}, &dst); err != nil {
+		t.Fatalf("VerifyWithSecrets failed for secondary secret: %v", err)
+	}
+
+	// VerifyRequireExp rejects tokens without exp
+	noExpTok, _ := jwt.Sign(testClaims{Sub: "u1"}, primary)
+	if err := jwt.VerifyRequireExp(noExpTok, primary, &dst); !errors.Is(err, jwt.ErrInvalidToken) {
+		t.Errorf("expected ErrInvalidToken when exp is missing, got: %v", err)
+	}
+
+	// Verify rejects non-HS256 header even if signed cleanly with the secret
+	badHdr := "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0" // {"alg":"none","typ":"JWT"}
+	parts := strings.Split(oldTok, ".")
+	signingInput := badHdr + "." + parts[1]
+	mac := hmac.New(sha256.New, []byte(primary))
+	mac.Write([]byte(signingInput))
+	badTok := signingInput + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	if err := jwt.Verify(badTok, primary, &dst); !errors.Is(err, jwt.ErrInvalidToken) {
+		t.Errorf("expected ErrInvalidToken for alg=none, got: %v", err)
 	}
 }

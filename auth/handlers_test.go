@@ -178,7 +178,7 @@ func TestRegisterRoutes_SetsCallbackPathFromPrefix(t *testing.T) {
 		t.Fatalf("expected status 400 for missing state on /api/auth/callback/google, got %d", w.Code)
 	}
 
-	redirectURI := registry.getRedirectURI(req, &registry.Providers[0])
+	redirectURI := registry.getRedirectURI(req, &registry.Providers[0], nil)
 	if !strings.HasSuffix(redirectURI, "/api/auth/callback/google") {
 		t.Fatalf("expected redirect URI to end with /api/auth/callback/google, got %s", redirectURI)
 	}
@@ -260,6 +260,7 @@ func TestLoginHandler_SuccessRedirect(t *testing.T) {
 	})
 
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/test-idp/login?return_to=/custom-return", nil)
+	req.Host = "ignored.example.com"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("X-Forwarded-Host", "app.example.com")
 	w := httptest.NewRecorder()
@@ -277,7 +278,8 @@ func TestLoginHandler_SuccessRedirect(t *testing.T) {
 	if !strings.Contains(loc, "client_id=test-client-123") {
 		t.Errorf("missing client_id in auth URL: %s", loc)
 	}
-	if !strings.Contains(loc, "redirect_uri=https%3A%2F%2Fapp.example.com%2Fapi%2Fauth%2Fcallback%2Ftest-idp") {
+	// X-Forwarded-Host must be ignored in favor of req.Host (when APIBaseURL is unset)
+	if !strings.Contains(loc, "redirect_uri=https%3A%2F%2Fignored.example.com%2Fapi%2Fauth%2Fcallback%2Ftest-idp") {
 		t.Errorf("missing or incorrect redirect_uri: %s", loc)
 	}
 
@@ -326,8 +328,8 @@ func TestCallbackHandler_ErrorFromIdP(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected status 400 for IdP error, got %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "access_denied") {
-		t.Errorf("expected body to contain error description, got %s", w.Body.String())
+	if strings.Contains(w.Body.String(), "access_denied") || strings.Contains(w.Body.String(), "user canceled") {
+		t.Errorf("expected error response to avoid reflecting raw IdP error params, got %s", w.Body.String())
 	}
 }
 
@@ -400,5 +402,89 @@ func TestTokenHandler_ProxySuccess(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "mock-access-token") {
 		t.Errorf("expected token response, got: %s", w.Body.String())
+	}
+}
+
+func TestCallbackHandler_RequiresStateCookie(t *testing.T) {
+	_, provider := setupMockOIDCServer(t)
+	registry := &OIDCRegistry{
+		StateSecret: "test-state-secret",
+		Providers: []RegisteredProvider{
+			{
+				Config: AuthProviderConfig{ID: "test-idp", ClientID: "test-client"},
+				Provider: provider,
+			},
+		},
+	}
+	router := mux.NewRouter()
+	registry.RegisterRoutes(router, &AuthRoutesOptions{PathPrefix: "/api/auth"})
+
+	// Missing cookie should be rejected even with state query parameter
+	req := httptest.NewRequest(http.MethodGet, "/api/auth/callback/test-idp?state=some-state&code=code123", nil)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when state cookie is missing, got %d", w.Code)
+	}
+
+	// Default router should disable /api/auth/token unless EnablePKCETokenProxy is true
+	tokenReq := httptest.NewRequest(http.MethodPost, "/api/auth/token", nil)
+	tokenW := httptest.NewRecorder()
+	router.ServeHTTP(tokenW, tokenReq)
+	if tokenW.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when EnablePKCETokenProxy is false, got %d", tokenW.Code)
+	}
+}
+
+func TestLoginHandler_CrossOriginReturnTo(t *testing.T) {
+	_, provider := setupMockOIDCServer(t)
+	registry := &OIDCRegistry{
+		StateSecret: "test-state-secret",
+		Providers: []RegisteredProvider{
+			{
+				Config:   AuthProviderConfig{ID: "test-idp", ClientID: "test-client"},
+				Provider: provider,
+			},
+		},
+	}
+
+	router := mux.NewRouter()
+	registry.RegisterRoutes(router, &AuthRoutesOptions{
+		PathPrefix:      "/api/auth",
+		DefaultReturnTo: "https://app.example.com/console.html",
+		AppURL:          "https://app.example.com",
+	})
+
+	// Matching AppURL preserves full return_to including login_nonce
+	validReturn := "https://app.example.com/console.html?login_nonce=xyz"
+	req1 := httptest.NewRequest(http.MethodGet, "/api/auth/test-idp/login?return_to="+url.QueryEscape(validReturn), nil)
+	w1 := httptest.NewRecorder()
+	router.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusFound {
+		t.Fatalf("expected 302, got %d", w1.Code)
+	}
+	var retCookie1 string
+	for _, c := range w1.Result().Cookies() {
+		if c.Name == "oidc_return_to" {
+			retCookie1 = c.Value
+		}
+	}
+	if retCookie1 != validReturn {
+		t.Errorf("expected preserved return_to %q, got %q", validReturn, retCookie1)
+	}
+
+	// Mismatched external origin is sanitized back to DefaultReturnTo
+	evilReturn := "https://evil.example.com/phish"
+	req2 := httptest.NewRequest(http.MethodGet, "/api/auth/test-idp/login?return_to="+url.QueryEscape(evilReturn), nil)
+	w2 := httptest.NewRecorder()
+	router.ServeHTTP(w2, req2)
+	var retCookie2 string
+	for _, c := range w2.Result().Cookies() {
+		if c.Name == "oidc_return_to" {
+			retCookie2 = c.Value
+		}
+	}
+	if retCookie2 != "https://app.example.com/console.html" {
+		t.Errorf("expected sanitized fallback https://app.example.com/console.html, got %q", retCookie2)
 	}
 }

@@ -167,5 +167,27 @@ func TestSessionAuthMiddleware(t *testing.T) {
 		if renewedClaims.Provider != "google" {
 			t.Errorf("renewed token has wrong provider: %s", renewedClaims.Provider)
 		}
+		if renewedClaims.AuthTime <= 0 {
+			t.Errorf("expected renewed token to preserve AuthTime")
+		}
+	}
+	if rec3.Header().Get("Cache-Control") != "private, no-store" {
+		t.Errorf("expected Cache-Control private, no-store on renewal, got %q", rec3.Header().Get("Cache-Control"))
+	}
+
+	// 4. Secondary secret verification & max session lifetime (F-15, F-17)
+	tmOld := auth.NewSessionTokenManager("old-secret")
+	rotatedTok, err := tmOld.MintUserSessionToken("user-rot", "google")
+	if err != nil {
+		t.Fatalf("Mint failed: %v", err)
+	}
+	tmNew := auth.NewSessionTokenManager("new-secret")
+	tmNew.SecondarySecret = "old-secret"
+	if _, err := tmNew.VerifyUserSessionToken(rotatedTok); err != nil {
+		t.Errorf("expected SecondarySecret verification to succeed: %v", err)
+	}
+	expiredMaxTok, _ := tmNew.MintRenewedUserSessionToken("user-rot", "google", time.Now().Add(-15*24*time.Hour).Unix(), time.Hour)
+	if _, err := tmNew.VerifyUserSessionToken(expiredMaxTok); err == nil {
+		t.Errorf("expected token older than MaxSessionLifetime (14d) to be rejected")
 	}
 }

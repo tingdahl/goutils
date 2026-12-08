@@ -230,7 +230,15 @@ func TestInvitations_URLHelpers(t *testing.T) {
 	}
 
 	link := invitations.BuildInviteURL("https://example.com", "console.html", "my-token")
-	if link != "https://example.com/console.html?invite=my-token" {
+	if link != "https://example.com/console.html#invite=my-token" {
 		t.Errorf("unexpected build URL: %s", link)
+	}
+
+	fragToken, fragClean := invitations.StripInviteParams("https://example.com/console.html#invite=frag-tok")
+	if fragToken != "frag-tok" {
+		t.Errorf("expected frag-tok, got %s", fragToken)
+	}
+	if fragClean != "https://example.com/console.html" {
+		t.Errorf("expected clean URL without fragment invite, got %s", fragClean)
 	}
 }

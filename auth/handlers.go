@@ -1,7 +1,10 @@
 package auth
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -55,8 +58,21 @@ type AuthRoutesOptions struct {
 	// Defaults to "/".
 	DefaultReturnTo string
 
+	// AppURL is the authoritative frontend application origin used to validate return_to targets
+	// (e.g. "https://app.example.com"). When empty, LoginHandler preserves relative or caller-handled
+	// return_to values so OnSuccess can validate them.
+	AppURL string
+
+	// APIBaseURL overrides the external origin used when building the OIDC redirect_uri
+	// (for example, "https://api.example.com"). When empty, r.Host is used (never X-Forwarded-Host).
+	APIBaseURL string
+
+	// EnablePKCETokenProxy enables the unauthenticated POST <PathPrefix>/token PKCE proxy endpoint.
+	// Disabled by default (returns 404).
+	EnablePKCETokenProxy bool
+
 	// OnSuccess is an optional hook called on successful authentication callback.
-	// If nil, the handler redirects to returnTo with "?token=<rawIDToken>".
+	// If nil, the handler redirects to returnTo with "#token=<rawIDToken>".
 	OnSuccess func(w http.ResponseWriter, r *http.Request, provider *RegisteredProvider, rawIDToken string, returnTo string)
 }
 
@@ -73,10 +89,14 @@ func (r *OIDCRegistry) getProvider(req *http.Request) *RegisteredProvider {
 	return r.GetProviderByID(id)
 }
 
-func (r *OIDCRegistry) getRedirectURI(req *http.Request, p *RegisteredProvider) string {
+func (r *OIDCRegistry) getRedirectURI(req *http.Request, p *RegisteredProvider, opts *AuthRoutesOptions) string {
 	redirectPath := p.Config.RedirectPath
 	if redirectPath == "" {
 		panic(fmt.Sprintf("auth: provider %q has no RedirectPath configured", p.Config.ID))
+	}
+
+	if opts != nil && strings.TrimSpace(opts.APIBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/") + redirectPath
 	}
 
 	scheme := "http"
@@ -84,12 +104,27 @@ func (r *OIDCRegistry) getRedirectURI(req *http.Request, p *RegisteredProvider) 
 		scheme = "https"
 	}
 
-	host := req.Host
-	if fwdHost := req.Header.Get("X-Forwarded-Host"); fwdHost != "" {
-		host = fwdHost
-	}
+	return fmt.Sprintf("%s://%s%s", scheme, req.Host, redirectPath)
+}
 
-	return fmt.Sprintf("%s://%s%s", scheme, host, redirectPath)
+func (r *OIDCRegistry) signStatePayload(payload string) string {
+	mac := hmac.New(sha256.New, r.getStateKey())
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (r *OIDCRegistry) verifyStateSignature(state string) (string, bool) {
+	idx := strings.LastIndex(state, ":")
+	if idx <= 0 || idx+1 >= len(state) {
+		return "", false
+	}
+	payload := state[:idx]
+	sig := state[idx+1:]
+	expected := r.signStatePayload(payload)
+	if subtle.ConstantTimeCompare([]byte(sig), []byte(expected)) != 1 {
+		return "", false
+	}
+	return payload, true
 }
 
 func (r *OIDCRegistry) getClientSecret(p *RegisteredProvider) string {
@@ -129,18 +164,22 @@ func (r *OIDCRegistry) LoginHandler(opts *AuthRoutesOptions) http.HandlerFunc {
 
 		isSecure := req.TLS != nil || req.Header.Get("X-Forwarded-Proto") == "https"
 
-		returnTo := req.URL.Query().Get("return_to")
-		if returnTo == "" {
+		returnTo := strings.TrimSpace(req.URL.Query().Get("return_to"))
+		if returnTo == "" || strings.ContainsAny(returnTo, "\r\n\t\\") {
 			returnTo = defaultReturnTo
 		}
+		if opts != nil && strings.TrimSpace(opts.AppURL) != "" {
+			returnTo = sanitizeWithOpts(returnTo, defaultReturnTo, opts)
+		}
 
-		// Generate random state token with encoded returnTo payload
+		// Generate random state token with encoded returnTo payload and HMAC signature
 		b := make([]byte, 16)
 		_, _ = rand.Read(b)
 		randomHex := hex.EncodeToString(b)
 		exp := time.Now().Add(15 * time.Minute).Unix()
 		returnToB64 := base64.RawURLEncoding.EncodeToString([]byte(returnTo))
-		state := fmt.Sprintf("%s:%d:%s:%s", p.Config.ID, exp, randomHex, returnToB64)
+		payload := fmt.Sprintf("%s:%d:%s:%s", p.Config.ID, exp, randomHex, returnToB64)
+		state := payload + ":" + r.signStatePayload(payload)
 
 		cookieName := "oidc_state_" + p.Config.ID
 		http.SetCookie(w, &http.Cookie{
@@ -163,7 +202,7 @@ func (r *OIDCRegistry) LoginHandler(opts *AuthRoutesOptions) http.HandlerFunc {
 			MaxAge:   900,
 		})
 
-		redirectURI := r.getRedirectURI(req, p)
+		redirectURI := r.getRedirectURI(req, p, opts)
 		clientSecret := r.getClientSecret(p)
 
 		scopes := p.Config.Scopes
@@ -216,7 +255,7 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 		if errParam := req.URL.Query().Get("error"); errParam != "" {
 			errDesc := req.URL.Query().Get("error_description")
 			slog.Warn("Identity provider returned error", "provider", p.Config.ID, "error", errParam, "desc", errDesc)
-			http.Error(w, fmt.Sprintf("Authentication failed: %s (%s)", errParam, errDesc), http.StatusBadRequest)
+			http.Error(w, "Authentication failed", http.StatusBadRequest)
 			return
 		}
 
@@ -226,22 +265,32 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 			return
 		}
 
+		isSecure := req.TLS != nil || req.Header.Get("X-Forwarded-Proto") == "https"
 		cookieName := "oidc_state_" + p.Config.ID
-		stateCookie, _ := req.Cookie(cookieName)
-		if stateCookie != nil && stateCookie.Value != "" {
-			if stateCookie.Value != state {
-				http.Error(w, "State mismatch error", http.StatusBadRequest)
-				return
-			}
-		} else {
-			parts := strings.Split(state, ":")
-			if len(parts) >= 2 {
-				exp, err := strconv.ParseInt(parts[1], 10, 64)
-				if err != nil || time.Now().Unix() > exp {
-					http.Error(w, "State has expired", http.StatusBadRequest)
-					return
-				}
-			}
+		stateCookie, cookieErr := req.Cookie(cookieName)
+		if cookieErr != nil || stateCookie == nil || stateCookie.Value == "" {
+			http.Error(w, "Missing or invalid state cookie", http.StatusBadRequest)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(state)) != 1 {
+			http.Error(w, "State mismatch error", http.StatusBadRequest)
+			return
+		}
+
+		payload, ok := r.verifyStateSignature(state)
+		if !ok {
+			http.Error(w, "Invalid state signature", http.StatusBadRequest)
+			return
+		}
+		parts := strings.Split(payload, ":")
+		if len(parts) < 2 || parts[0] != p.Config.ID {
+			http.Error(w, "Invalid state payload", http.StatusBadRequest)
+			return
+		}
+		exp, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || time.Now().Unix() > exp {
+			http.Error(w, "State has expired", http.StatusBadRequest)
+			return
 		}
 
 		http.SetCookie(w, &http.Cookie{
@@ -250,6 +299,8 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 			Path:     "/",
 			MaxAge:   -1,
 			HttpOnly: true,
+			Secure:   isSecure,
+			SameSite: http.SameSiteLaxMode,
 		})
 
 		code := req.URL.Query().Get("code")
@@ -263,7 +314,7 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 			return
 		}
 
-		redirectURI := r.getRedirectURI(req, p)
+		redirectURI := r.getRedirectURI(req, p, opts)
 		clientSecret := r.getClientSecret(p)
 
 		oauth2Config := &oauth2.Config{
@@ -277,7 +328,7 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 		oauth2Token, err := oauth2Config.Exchange(req.Context(), code)
 		if err != nil {
 			slog.Error("Failed to exchange authorization code for token", "provider", p.Config.ID, "error", err)
-			http.Error(w, "Failed to exchange authorization code with identity provider: "+err.Error(), http.StatusBadGateway)
+			http.Error(w, "Failed to exchange authorization code with identity provider", http.StatusBadGateway)
 			return
 		}
 
@@ -291,12 +342,11 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 		if p.Verifier != nil {
 			if _, err := p.Verifier.Verify(req.Context(), rawIDToken); err != nil {
 				slog.Error("Failed to verify ID token", "provider", p.Config.ID, "error", err)
-				http.Error(w, "Failed to verify ID token: "+err.Error(), http.StatusUnauthorized)
+				http.Error(w, "Failed to verify ID token", http.StatusUnauthorized)
 				return
 			}
 		}
 
-		isSecure := req.TLS != nil || req.Header.Get("X-Forwarded-Proto") == "https"
 		returnTo := defaultReturnTo
 		if retCookie, err := req.Cookie("oidc_return_to"); err == nil && retCookie.Value != "" {
 			returnTo = retCookie.Value
@@ -307,10 +357,10 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 				MaxAge:   -1,
 				HttpOnly: true,
 				Secure:   isSecure,
+				SameSite: http.SameSiteLaxMode,
 			})
 		} else {
-			// Fallback: extract return_to from state parameter
-			parts := strings.Split(state, ":")
+			// Fallback: extract return_to from verified state payload
 			if len(parts) >= 4 {
 				if decoded, err := base64.RawURLEncoding.DecodeString(parts[3]); err == nil && len(decoded) > 0 {
 					returnTo = string(decoded)
@@ -323,13 +373,31 @@ func (r *OIDCRegistry) CallbackHandler(opts *AuthRoutesOptions) http.HandlerFunc
 			return
 		}
 
-		sep := "?"
-		if strings.Contains(returnTo, "?") {
-			sep = "&"
-		}
-		targetURL := fmt.Sprintf("%s%stoken=%s", returnTo, sep, url.QueryEscape(rawIDToken))
+		safeReturn := sanitizeWithOpts(returnTo, defaultReturnTo, opts)
+		targetURL := fmt.Sprintf("%s#token=%s", safeReturn, url.QueryEscape(rawIDToken))
 		http.Redirect(w, req, targetURL, http.StatusFound)
 	}
+}
+
+func sanitizeWithOpts(returnTo, defaultReturnTo string, opts *AuthRoutesOptions) string {
+	appURL := ""
+	if opts != nil {
+		appURL = strings.TrimSpace(opts.AppURL)
+	}
+	fallbackPath := "/"
+	if strings.TrimSpace(defaultReturnTo) != "" {
+		if u, err := url.Parse(strings.TrimSpace(defaultReturnTo)); err == nil && u.Scheme != "" && u.Host != "" {
+			if appURL == "" {
+				appURL = fmt.Sprintf("%s://%s", u.Scheme, u.Host)
+			}
+			if u.Path != "" {
+				fallbackPath = u.Path
+			}
+		} else {
+			fallbackPath = defaultReturnTo
+		}
+	}
+	return SanitizeReturnTo(returnTo, appURL, fallbackPath)
 }
 
 // TokenHandler handles POST token exchange proxy requests (for client-side PKCE flows).
@@ -449,7 +517,6 @@ func (r *OIDCRegistry) RegisterRoutes(router *mux.Router, opts *AuthRoutesOption
 
 	loginHandler := r.LoginHandler(opts)
 	callbackHandler := r.CallbackHandler(opts)
-	tokenHandler := r.TokenHandler()
 
 	// Login routes
 	router.HandleFunc(prefix+"/{id}/login", loginHandler).Methods(http.MethodGet)
@@ -466,6 +533,9 @@ func (r *OIDCRegistry) RegisterRoutes(router *mux.Router, opts *AuthRoutesOption
 		}
 	}
 
-	// Token proxy route
-	router.HandleFunc(prefix+"/token", tokenHandler).Methods(http.MethodPost)
+	// Token proxy route (disabled by default; opt-in for browser PKCE flows)
+	if opts.EnablePKCETokenProxy {
+		tokenHandler := r.TokenHandler()
+		router.HandleFunc(prefix+"/token", tokenHandler).Methods(http.MethodPost)
+	}
 }

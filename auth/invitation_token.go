@@ -26,7 +26,8 @@ type InvitationClaims struct {
 
 // InvitationTokenManager handles creation and verification of signed invitation tokens.
 type InvitationTokenManager struct {
-	Secret string
+	Secret          string
+	SecondarySecret string
 }
 
 // NewInvitationTokenManager initializes an InvitationTokenManager with the given secret.
@@ -55,7 +56,11 @@ func (tm *InvitationTokenManager) VerifyInvitationToken(tokenStr string) (*Invit
 		return nil, jwt.ErrMissingSecret
 	}
 	var claims InvitationClaims
-	if err := jwt.Verify(tokenStr, tm.Secret, &claims); err != nil {
+	secrets := []string{tm.Secret}
+	if tm.SecondarySecret != "" {
+		secrets = append(secrets, tm.SecondarySecret)
+	}
+	if err := jwt.VerifyWithSecretsRequireExp(tokenStr, secrets, &claims); err != nil {
 		return nil, err
 	}
 	if claims.Typ != TokenTypInvitation {

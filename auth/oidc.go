@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -116,7 +117,25 @@ func (p *RegisteredProvider) initProvider(ctx context.Context) error {
 
 // OIDCRegistry manages a collection of initialized OIDC providers.
 type OIDCRegistry struct {
-	Providers []RegisteredProvider
+	Providers   []RegisteredProvider
+	StateSecret string
+	stateOnce   sync.Once
+	stateKey    []byte
+}
+
+func (r *OIDCRegistry) getStateKey() []byte {
+	if r != nil && r.StateSecret != "" {
+		return []byte(r.StateSecret)
+	}
+	if r != nil {
+		r.stateOnce.Do(func() {
+			k := make([]byte, 32)
+			_, _ = rand.Read(k)
+			r.stateKey = k
+		})
+		return r.stateKey
+	}
+	return nil
 }
 
 // GetProviderByID returns a registered provider by its unique ID.

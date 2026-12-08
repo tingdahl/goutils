@@ -129,21 +129,17 @@ func (c *EntitlementClient) Transactions() []*EntitlementTransactionProto {
 	return c.data.Transactions
 }
 
-func (c *EntitlementClient) GetCurrentEntitlementValues() map[int32]int64 {
-	c.Rwlock.RLock()
-	defer c.Rwlock.RUnlock()
-
+func computeEntitlementValues(doc *EntitlementProto) map[int32]int64 {
 	values := map[int32]int64{}
-	for dimId := range c.data.Dimensions {
+	for dimId := range doc.Dimensions {
 		values[dimId] = 0
 	}
 
 	// Transactions are sorted by effective_at_unix_ms when they are written so we can just iterate
-	for _, tx := range c.data.Transactions {
-
+	for _, tx := range doc.Transactions {
 		for dimId, val := range tx.DimensionValues {
-			if _, ok := c.data.Dimensions[dimId]; !ok {
-				slog.Error("Dimension found on transaction but not in entitlement", "tenant_id", c.TenantID(), "dimension_id", dimId)
+			if _, ok := doc.Dimensions[dimId]; !ok {
+				slog.Error("Dimension found on transaction but not in entitlement", "tenant_id", doc.TenantId, "dimension_id", dimId)
 				continue
 			}
 
@@ -158,6 +154,13 @@ func (c *EntitlementClient) GetCurrentEntitlementValues() map[int32]int64 {
 	}
 
 	return values
+}
+
+func (c *EntitlementClient) GetCurrentEntitlementValues() map[int32]int64 {
+	c.Rwlock.RLock()
+	defer c.Rwlock.RUnlock()
+
+	return computeEntitlementValues(&c.data)
 }
 
 func (t *EntitlementTransactionProto) validate() error {
@@ -198,12 +201,30 @@ func (t *EntitlementTransactionProto) validate() error {
 }
 
 func (c *EntitlementClient) AddTransaction(ctx context.Context, transaction *EntitlementTransactionProto) error {
+	return c.AddTransactionWithCheck(ctx, transaction, nil)
+}
+
+// AddTransactionWithCheck atomically validates a precondition inside Document.Update's
+// CAS loop before appending the transaction, ensuring balance checks cannot race with
+// concurrent mutations or be bypassed by stale reads.
+func (c *EntitlementClient) AddTransactionWithCheck(
+	ctx context.Context,
+	transaction *EntitlementTransactionProto,
+	checkFn func(current map[int32]int64, txs []*EntitlementTransactionProto) error,
+) error {
 	if err := transaction.validate(); err != nil {
 		return err
 	}
 
 	return c.Update(ctx, func(m proto.Message) error {
 		msg := m.(*EntitlementProto)
+		if checkFn != nil {
+			current := computeEntitlementValues(msg)
+			if err := checkFn(current, msg.Transactions); err != nil {
+				return err
+			}
+		}
+
 		if transaction.CreatedAtUnixMs <= 0 {
 			transaction.CreatedAtUnixMs = time.Now().UnixMilli()
 		}
@@ -223,6 +244,47 @@ func (c *EntitlementClient) AddTransaction(ctx context.Context, transaction *Ent
 		}
 
 		msg.Transactions = append(msg.Transactions, transaction)
+		sort.SliceStable(msg.Transactions, func(i, j int) bool {
+			return msg.Transactions[i].EffectiveAtUnixMs < msg.Transactions[j].EffectiveAtUnixMs
+		})
+		return nil
+	})
+}
+
+// ReplaceTransaction atomically replaces oldTransactionID with replacement inside a single CAS Update.
+func (c *EntitlementClient) ReplaceTransaction(ctx context.Context, oldTransactionID int64, replacement *EntitlementTransactionProto) error {
+	if err := replacement.validate(); err != nil {
+		return err
+	}
+
+	return c.Update(ctx, func(m proto.Message) error {
+		msg := m.(*EntitlementProto)
+		foundIdx := -1
+		var maxId int64 = 0
+		for i, item := range msg.Transactions {
+			if item.TransactionId > maxId {
+				maxId = item.TransactionId
+			}
+			if item.TransactionId == oldTransactionID {
+				foundIdx = i
+			}
+		}
+		if foundIdx < 0 {
+			return errors.New("transaction not found")
+		}
+
+		if replacement.CreatedAtUnixMs <= 0 {
+			replacement.CreatedAtUnixMs = time.Now().UnixMilli()
+		}
+		if replacement.EffectiveAtUnixMs <= 0 {
+			replacement.EffectiveAtUnixMs = replacement.CreatedAtUnixMs
+		}
+
+		msg.Transactions = append(msg.Transactions[:foundIdx], msg.Transactions[foundIdx+1:]...)
+		if replacement.TransactionId <= 0 {
+			replacement.TransactionId = maxId + 1
+		}
+		msg.Transactions = append(msg.Transactions, replacement)
 		sort.SliceStable(msg.Transactions, func(i, j int) bool {
 			return msg.Transactions[i].EffectiveAtUnixMs < msg.Transactions[j].EffectiveAtUnixMs
 		})

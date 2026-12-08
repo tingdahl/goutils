@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -151,15 +152,35 @@ func Query(ctx context.Context, sc storage.StorageClient, prefix string, limit i
 		return []AuditEntry{}, nil
 	}
 
-	entries := make([]AuditEntry, 0, len(objects))
+	jsonObjects := make([]storage.StorageObject, 0, len(objects))
+	for _, obj := range objects {
+		if strings.HasSuffix(obj.Key, ".json") {
+			jsonObjects = append(jsonObjects, obj)
+		}
+	}
+	if len(jsonObjects) == 0 {
+		return []AuditEntry{}, nil
+	}
+
+	// Sort candidate keys chronologically before reading objects so limit caps S3/storage I/O.
+	sort.Slice(jsonObjects, func(i, j int) bool {
+		tsI, idI := parseAuditKeyOrder(jsonObjects[i].Key)
+		tsJ, idJ := parseAuditKeyOrder(jsonObjects[j].Key)
+		if tsI != tsJ {
+			return tsI < tsJ
+		}
+		return idI < idJ
+	})
+	if limit > 0 && len(jsonObjects) > limit {
+		jsonObjects = jsonObjects[len(jsonObjects)-limit:]
+	}
+
+	entries := make([]AuditEntry, 0, len(jsonObjects))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	semaphore := make(chan struct{}, 16) // bounded concurrency
 
-	for _, obj := range objects {
-		if !strings.HasSuffix(obj.Key, ".json") {
-			continue
-		}
+	for _, obj := range jsonObjects {
 		wg.Add(1)
 		go func(key string) {
 			defer wg.Done()
@@ -199,4 +220,18 @@ func Query(ctx context.Context, sc storage.StorageClient, prefix string, limit i
 	}
 
 	return entries, nil
+}
+
+func parseAuditKeyOrder(key string) (int64, string) {
+	base := key
+	if idx := strings.LastIndex(base, "/"); idx >= 0 {
+		base = base[idx+1:]
+	}
+	base = strings.TrimSuffix(base, ".json")
+	if us := strings.IndexByte(base, '_'); us > 0 {
+		if ts, err := strconv.ParseInt(base[:us], 10, 64); err == nil {
+			return ts, base[us+1:]
+		}
+	}
+	return 0, base
 }

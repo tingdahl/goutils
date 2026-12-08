@@ -342,14 +342,26 @@ func GetInvitationsClient(ctx context.Context, targetID int64) (*InvitationsClie
 	return client, nil
 }
 
-// StripInviteParams extracts the invite query token if present, and removes invite/tenant/company params.
+	// StripInviteParams extracts the invite token (preferring the URL fragment `#invite=...`, falling back
+	// to query `?invite=...` for legacy links) and removes invite/tenant/company params.
 func StripInviteParams(targetURL string) (inviteToken string, cleanURL string) {
 	u, err := url.Parse(targetURL)
 	if err != nil {
 		return "", targetURL
 	}
+	if u.Fragment != "" {
+		if fragVals, ferr := url.ParseQuery(u.Fragment); ferr == nil {
+			if tok := fragVals.Get(ParamInvite); tok != "" {
+				inviteToken = tok
+				fragVals.Del(ParamInvite)
+				u.Fragment = fragVals.Encode()
+			}
+		}
+	}
 	q := u.Query()
-	inviteToken = q.Get(ParamInvite)
+	if inviteToken == "" {
+		inviteToken = q.Get(ParamInvite)
+	}
 	q.Del(ParamInvite)
 	q.Del(ParamInviteResult)
 	q.Del(ParamInviteTarget)
@@ -382,13 +394,10 @@ func DecorateInviteResult(targetURL, result string, targetID int64) string {
 	return u.String()
 }
 
-// BuildInviteURL builds a full invite link for a given base URL, app path, and token.
+// BuildInviteURL builds a full invite link for a given base URL, app path, and token,
+// delivering the token in the URL hash fragment (`#invite=...`) to avoid Referer/server log leakage.
 func BuildInviteURL(baseURL, appPath, token string) string {
 	base := strings.TrimRight(baseURL, "/")
 	path := strings.TrimLeft(appPath, "/")
-	sep := "?"
-	if strings.Contains(path, "?") {
-		sep = "&"
-	}
-	return fmt.Sprintf("%s/%s%sinvite=%s", base, path, sep, url.QueryEscape(token))
+	return fmt.Sprintf("%s/%s#invite=%s", base, path, url.QueryEscape(token))
 }

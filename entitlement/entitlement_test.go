@@ -2,6 +2,7 @@ package entitlement_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -907,6 +908,65 @@ func TestEntitlement_LegacyTransactionsCompatibility(t *testing.T) {
 	}
 	if savedProto.Transactions[1].GetUserId() != newUserID {
 		t.Errorf("expected saved new tx UserId %q, got %q", newUserID, savedProto.Transactions[1].GetUserId())
+	}
+}
+
+func TestEntitlement_AddTransactionWithCheckAndReplace(t *testing.T) {
+	initTestPackage(t)
+	ctx := context.Background()
+
+	const tenantID int64 = 9003
+	client, err := entitlement.GetEntitlementClient(ctx, tenantID)
+	if err != nil {
+		t.Fatalf("GetEntitlementClient failed: %v", err)
+	}
+	err = client.AddDimensions(ctx, map[int32]*entitlement.EntitlementDimensionProto{
+		1: {Name: "minutes"},
+	})
+	if err != nil {
+		t.Fatalf("AddDimensions failed: %v", err)
+	}
+
+	lease := &entitlement.EntitlementTransactionProto{
+		TransactionType:   entitlement.EntitlementTransactionType_ENTITLEMENT_TRANSACTION_TYPE_LEASE,
+		EffectiveAtUnixMs: 1000,
+		ExpiresAtUnixMs:   5000,
+		DimensionValues:   map[int32]int64{1: 100},
+		Description:       "initial credit",
+	}
+	if err := client.AddTransaction(ctx, lease); err != nil {
+		t.Fatalf("AddTransaction failed: %v", err)
+	}
+	leaseID := client.Transactions()[0].TransactionId
+
+	// CheckFn rejects overdraft inside atomic CAS
+	err = client.AddTransactionWithCheck(ctx, &entitlement.EntitlementTransactionProto{
+		TransactionType:   entitlement.EntitlementTransactionType_ENTITLEMENT_TRANSACTION_TYPE_INCREMENTING,
+		EffectiveAtUnixMs: 2000,
+		DimensionValues:   map[int32]int64{1: -200},
+		Description:       "overdraft",
+	}, func(current map[int32]int64, _ []*entitlement.EntitlementTransactionProto) error {
+		if current[1] < 200 {
+			return errors.New("insufficient balance")
+		}
+		return nil
+	})
+	if err == nil {
+		t.Fatalf("expected AddTransactionWithCheck to fail on insufficient balance")
+	}
+
+	// ReplaceTransaction atomically swaps lease for final debit
+	err = client.ReplaceTransaction(ctx, leaseID, &entitlement.EntitlementTransactionProto{
+		TransactionType:   entitlement.EntitlementTransactionType_ENTITLEMENT_TRANSACTION_TYPE_INCREMENTING,
+		EffectiveAtUnixMs: 2500,
+		DimensionValues:   map[int32]int64{1: 60},
+		Description:       "final credit",
+	})
+	if err != nil {
+		t.Fatalf("ReplaceTransaction failed: %v", err)
+	}
+	if got := client.GetCurrentEntitlementValues()[1]; got != 60 {
+		t.Errorf("expected balance 60 after ReplaceTransaction, got %d", got)
 	}
 }
 

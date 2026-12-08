@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/tingdahl/goutils/cron"
@@ -111,6 +112,41 @@ func TestRegistryHandler(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("expected status 500, got %d", rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "something went wrong") {
+			t.Errorf("expected raw task error string not to leak in HTTP response: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("Rejects concurrent overlap with 409", func(t *testing.T) {
+		reg := cron.NewRegistry()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		reg.Register("slowTask", func(ctx context.Context) error {
+			close(started)
+			<-release
+			return nil
+		})
+		h := reg.Handler(func() string { return validSecret }, nil)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			req1 := httptest.NewRequest(http.MethodGet, "/api/cron", nil)
+			req1.Header.Set("Authorization", "Bearer "+validSecret)
+			h.ServeHTTP(httptest.NewRecorder(), req1)
+		}()
+
+		<-started
+		req2 := httptest.NewRequest(http.MethodGet, "/api/cron", nil)
+		req2.Header.Set("Authorization", "Bearer "+validSecret)
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, req2)
+		close(release)
+		<-done
+
+		if rec2.Code != http.StatusConflict {
+			t.Fatalf("expected 409 Conflict for overlapping cron invocation, got %d", rec2.Code)
 		}
 	})
 }
