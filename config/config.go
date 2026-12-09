@@ -45,6 +45,7 @@ const (
 	EnvSMTPAuthMethod      = "SMTP_AUTH_METHOD"
 	EnvSMTPHelo            = "SMTP_HELO"
 	EnvLocalStorageDir     = "LOCAL_STORAGE_DIR"
+	EnvSQLiteStoragePath   = "SQLITE_STORAGE_PATH"
 
 	DefaultEnvironment = "dev"
 	DefaultPort        = "8080"
@@ -310,6 +311,11 @@ func (c *ConfigManager) GetLocalStorageDir() string {
 	return c.GetConfigString(EnvLocalStorageDir)
 }
 
+// GetSQLiteStoragePath returns SQLITE_STORAGE_PATH.
+func (c *ConfigManager) GetSQLiteStoragePath() string {
+	return c.GetConfigString(EnvSQLiteStoragePath)
+}
+
 // Package-level helper functions delegating to default singleton
 
 // GetEnvironment returns the current environment from default Config.
@@ -345,4 +351,9 @@ func GetEmailProvider() string {
 // GetLocalStorageDir returns the local storage base directory from default Config.
 func GetLocalStorageDir() string {
 	return Config().GetLocalStorageDir()
+}
+
+// GetSQLiteStoragePath returns the SQLite storage file path from default Config.
+func GetSQLiteStoragePath() string {
+	return Config().GetSQLiteStoragePath()
 }

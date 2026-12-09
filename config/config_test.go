@@ -358,4 +358,9 @@ func TestDefaultConfig(t *testing.T) {
 	if GetLocalStorageDir() != "/tmp/local-store" {
 		t.Errorf("GetLocalStorageDir() = %q, want '/tmp/local-store'", GetLocalStorageDir())
 	}
+
+	t.Setenv(EnvSQLiteStoragePath, "/tmp/kvittoburken.sqlite")
+	if GetSQLiteStoragePath() != "/tmp/kvittoburken.sqlite" {
+		t.Errorf("GetSQLiteStoragePath() = %q, want '/tmp/kvittoburken.sqlite'", GetSQLiteStoragePath())
+	}
 }
