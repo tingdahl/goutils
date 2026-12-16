@@ -327,3 +327,42 @@ func TestSQLiteStorageClient_SaveAsAndDynamicRoutes(t *testing.T) {
 		t.Fatalf("expected single snapshot file, got %+v", entries)
 	}
 }
+
+func TestSQLiteStorageClient_ClosePath(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "pooled.db")
+	ctx := context.Background()
+
+	c1, err := NewSQLiteStorageClient(map[string]string{config.EnvSQLiteStoragePath: dbPath})
+	if err != nil {
+		t.Fatalf("NewSQLiteStorageClient(c1) failed: %v", err)
+	}
+	c2, err := NewSQLiteStorageClient(map[string]string{config.EnvSQLiteStoragePath: dbPath})
+	if err != nil {
+		t.Fatalf("NewSQLiteStorageClient(c2) failed: %v", err)
+	}
+	if _, err := c1.WriteRawObject(ctx, "hello.txt", []byte("world")); err != nil {
+		t.Fatal(err)
+	}
+
+	// ClosePath releases the pooled *sql.DB regardless of outstanding client refs
+	if err := ClosePath(dbPath); err != nil {
+		t.Fatalf("ClosePath failed: %v", err)
+	}
+	if err := os.Remove(dbPath); err != nil {
+		t.Fatalf("os.Remove after ClosePath failed: %v", err)
+	}
+	// Closing stale references remains safe
+	_ = c1.(*SQLiteStorageClient).Close()
+	_ = c2.(*SQLiteStorageClient).Close()
+
+	// Reopening the path creates a fresh database cleanly
+	c3, err := NewSQLiteStorageClient(map[string]string{config.EnvSQLiteStoragePath: dbPath})
+	if err != nil {
+		t.Fatalf("NewSQLiteStorageClient(c3) after ClosePath failed: %v", err)
+	}
+	t.Cleanup(func() { _ = c3.(*SQLiteStorageClient).Close() })
+	if _, _, err := c3.ReadRawObject(ctx, "hello.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist in reopened DB, got %v", err)
+	}
+}

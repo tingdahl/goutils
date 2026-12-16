@@ -131,6 +131,30 @@ func releasePooledDB(absPath string) error {
 	return nil
 }
 
+// ClosePath closes and removes any pooled SQLite database connection for path.
+func ClosePath(path string) error {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil
+	}
+	absPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return err
+	}
+
+	dbPoolMu.Lock()
+	entry, ok := dbPool[absPath]
+	if ok {
+		delete(dbPool, absPath)
+	}
+	dbPoolMu.Unlock()
+
+	if !ok {
+		return nil
+	}
+	return entry.db.Close()
+}
+
 // SQLiteStorageClient implements storage.StorageClient backed by a single SQLite database file.
 type SQLiteStorageClient struct {
 	dbPath  string
