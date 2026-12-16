@@ -115,7 +115,18 @@ func Handler(client *LocalStorageClient, routePrefix ...string) http.Handler {
 
 		switch r.Method {
 		case http.MethodGet:
-			data, _, err := client.ReadRawObject(r.Context(), objectKey)
+			isZstd := storage.IsZstdKey(objectKey)
+			supportsZstd := isZstd && strings.Contains(r.Header.Get("Accept-Encoding"), "zstd")
+
+			var (
+				data []byte
+				err  error
+			)
+			if isZstd && !supportsZstd {
+				data, _, err = client.ReadObject(r.Context(), objectKey)
+			} else {
+				data, _, err = client.ReadRawObject(r.Context(), objectKey)
+			}
 			if err != nil {
 				if errors.Is(err, ErrInvalidObjectKey) {
 					http.Error(w, err.Error(), http.StatusBadRequest)
@@ -128,9 +139,13 @@ func Handler(client *LocalStorageClient, routePrefix ...string) http.Handler {
 				http.Error(w, "Failed to read object", http.StatusInternalServerError)
 				return
 			}
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Type", storage.ContentTypeFromKey(objectKey))
-			if storage.IsZstdKey(objectKey) {
-				w.Header().Set("Content-Encoding", "zstd")
+			if isZstd {
+				w.Header().Set("Vary", "Accept-Encoding")
+				if supportsZstd {
+					w.Header().Set("Content-Encoding", "zstd")
+				}
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)

@@ -274,28 +274,35 @@ func (c *SQLiteStorageClient) GetCurrentRevision(ctx context.Context, object str
 	return rev, nil
 }
 
-// ReadRawObject reads the raw stored bytes without decompression.
-func (c *SQLiteStorageClient) ReadRawObject(ctx context.Context, object string) ([]byte, string, error) {
+// readRawObjectWithContentType reads the raw stored bytes, revision, and content type without decompression.
+func (c *SQLiteStorageClient) readRawObjectWithContentType(ctx context.Context, object string) ([]byte, string, string, error) {
 	if err := validateObjectKey(object); err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 
 	var data []byte
 	var rev string
-	err := c.db.QueryRowContext(ctx, "SELECT data, revision FROM objects WHERE key = ?", object).Scan(&data, &rev)
+	var contentType string
+	err := c.db.QueryRowContext(ctx, "SELECT data, revision, content_type FROM objects WHERE key = ?", object).Scan(&data, &rev, &contentType)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", fmt.Errorf("sqlite: object %s not found: %w", object, os.ErrNotExist)
+		return nil, "", "", fmt.Errorf("sqlite: object %s not found: %w", object, os.ErrNotExist)
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
 	if int64(len(data)) > c.maxRead {
-		return nil, "", ErrObjectTooLarge
+		return nil, "", "", ErrObjectTooLarge
 	}
 	if data == nil {
 		data = []byte{}
 	}
-	return data, rev, nil
+	return data, rev, contentType, nil
+}
+
+// ReadRawObject reads the raw stored bytes without decompression.
+func (c *SQLiteStorageClient) ReadRawObject(ctx context.Context, object string) ([]byte, string, error) {
+	data, rev, _, err := c.readRawObjectWithContentType(ctx, object)
+	return data, rev, err
 }
 
 // ReadObject reads an object from SQLite storage, decompressing Zstandard payloads when the key ends with .zst.
@@ -317,7 +324,7 @@ func (c *SQLiteStorageClient) ReadObject(ctx context.Context, object string) ([]
 	return raw, rev, nil
 }
 
-func (c *SQLiteStorageClient) writePayload(ctx context.Context, object string, payload []byte, checkRevision bool, expectedRev string) (string, error) {
+func (c *SQLiteStorageClient) writePayloadWithContentType(ctx context.Context, object string, payload []byte, contentType string, checkRevision bool, expectedRev string) (string, error) {
 	if err := validateObjectKey(object); err != nil {
 		return "", err
 	}
@@ -330,7 +337,10 @@ func (c *SQLiteStorageClient) writePayload(ctx context.Context, object string, p
 
 	newRev := sha256Hex(payload)
 	nowMs := time.Now().UnixMilli()
-	ctype := storage.ContentTypeFromKey(object)
+	ctype := strings.TrimSpace(contentType)
+	if ctype == "" {
+		ctype = storage.ContentTypeFromKey(object)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -400,12 +410,17 @@ func (c *SQLiteStorageClient) WriteObject(ctx context.Context, object string, da
 		}
 		payload = compressed
 	}
-	return c.writePayload(ctx, object, payload, false, "")
+	return c.writePayloadWithContentType(ctx, object, payload, "", false, "")
 }
 
 // WriteRawObject writes raw data directly to SQLite storage without compression.
 func (c *SQLiteStorageClient) WriteRawObject(ctx context.Context, object string, data []byte) (string, error) {
-	return c.writePayload(ctx, object, data, false, "")
+	return c.writePayloadWithContentType(ctx, object, data, "", false, "")
+}
+
+// writeRawObjectWithContentType writes raw data directly to SQLite storage with an explicit Content-Type.
+func (c *SQLiteStorageClient) writeRawObjectWithContentType(ctx context.Context, object string, data []byte, contentType string) (string, error) {
+	return c.writePayloadWithContentType(ctx, object, data, contentType, false, "")
 }
 
 // WriteObjectIfRevisionMatch conditionally writes data if the existing object's SHA-256 revision matches.
@@ -418,7 +433,7 @@ func (c *SQLiteStorageClient) WriteObjectIfRevisionMatch(ctx context.Context, ob
 		}
 		payload = compressed
 	}
-	return c.writePayload(ctx, object, payload, true, revision)
+	return c.writePayloadWithContentType(ctx, object, payload, "", true, revision)
 }
 
 // DeleteObject removes an object from SQLite storage idempotently.

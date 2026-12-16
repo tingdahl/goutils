@@ -183,11 +183,28 @@ func TestSQLiteStorageClient_ListAndHTTP(t *testing.T) {
 		t.Fatalf("GetObjectLink = (%q, %v)", link, err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, link, nil)
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "zstd" {
-		t.Fatalf("HTTP GET status=%d encoding=%q", rec.Code, rec.Header().Get("Content-Encoding"))
+	// GET without Accept-Encoding: zstd serves decompressed payload
+	reqPlain := httptest.NewRequest(http.MethodGet, link, nil)
+	recPlain := httptest.NewRecorder()
+	router.ServeHTTP(recPlain, reqPlain)
+	if recPlain.Code != http.StatusOK || recPlain.Header().Get("Content-Encoding") != "" ||
+		recPlain.Header().Get("Cache-Control") != "no-store" || recPlain.Header().Get("Vary") != "Accept-Encoding" ||
+		!bytes.Equal(recPlain.Body.Bytes(), []byte("compressed-over-http")) {
+		t.Fatalf("HTTP GET (plain) status=%d headers=%v body=%q", recPlain.Code, recPlain.Header(), recPlain.Body.String())
+	}
+
+	// GET with Accept-Encoding: zstd serves raw compressed payload
+	reqZstd := httptest.NewRequest(http.MethodGet, link, nil)
+	reqZstd.Header.Set("Accept-Encoding", "gzip, zstd")
+	recZstd := httptest.NewRecorder()
+	router.ServeHTTP(recZstd, reqZstd)
+	if recZstd.Code != http.StatusOK || recZstd.Header().Get("Content-Encoding") != "zstd" ||
+		recZstd.Header().Get("Cache-Control") != "no-store" || recZstd.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("HTTP GET (zstd) status=%d headers=%v", recZstd.Code, recZstd.Header())
+	}
+	decompressed, err := storage.DecompressZstd(recZstd.Body.Bytes())
+	if err != nil || !bytes.Equal(decompressed, []byte("compressed-over-http")) {
+		t.Fatalf("HTTP GET (zstd) body decompress mismatch: err=%v got=%q", err, string(decompressed))
 	}
 
 	upLink, err := client.GetUploadLink(ctx, "companies/100/upload.txt", 60, "text/plain")
@@ -203,6 +220,29 @@ func TestSQLiteStorageClient_ListAndHTTP(t *testing.T) {
 	readBack, _, err := client.ReadRawObject(ctx, "companies/100/upload.txt")
 	if err != nil || string(readBack) != "uploaded-via-http" {
 		t.Fatalf("ReadRawObject after HTTP PUT = (%q, %v)", string(readBack), err)
+	}
+
+	// Extensionless raw file key preserves PUT Content-Type on subsequent GET
+	pdfLink, err := client.GetUploadLink(ctx, "companies/100/files/42", 60, "application/pdf")
+	if err != nil || pdfLink != "/_storage/companies/100/files/42" {
+		t.Fatalf("GetUploadLink(extensionless) = (%q, %v)", pdfLink, err)
+	}
+	pdfBytes := []byte("%PDF-1.4\n%fake-pdf")
+	putPdfReq := httptest.NewRequest(http.MethodPut, pdfLink, bytes.NewReader(pdfBytes))
+	putPdfReq.Header.Set("Content-Type", "application/pdf")
+	putPdfRec := httptest.NewRecorder()
+	router.ServeHTTP(putPdfRec, putPdfReq)
+	if putPdfRec.Code != http.StatusOK {
+		t.Fatalf("HTTP PUT(pdf) status=%d", putPdfRec.Code)
+	}
+
+	getPdfReq := httptest.NewRequest(http.MethodGet, pdfLink, nil)
+	getPdfRec := httptest.NewRecorder()
+	router.ServeHTTP(getPdfRec, getPdfReq)
+	if getPdfRec.Code != http.StatusOK ||
+		getPdfRec.Header().Get("Content-Type") != "application/pdf" ||
+		!bytes.Equal(getPdfRec.Body.Bytes(), pdfBytes) {
+		t.Fatalf("HTTP GET(extensionless pdf) status=%d ctype=%q body=%q", getPdfRec.Code, getPdfRec.Header().Get("Content-Type"), getPdfRec.Body.Bytes())
 	}
 }
 

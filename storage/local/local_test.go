@@ -246,14 +246,30 @@ func TestLocalStorageClient_LinksAndOptionalHTTPRoutes(t *testing.T) {
 		t.Errorf("httpLink = %q, want /_storage/tenants/1/doc.pb.zst", httpLink)
 	}
 
+	// GET without Accept-Encoding: zstd serves decompressed payload
+	reqPlain := httptest.NewRequest(http.MethodGet, httpLink, nil)
+	recPlain := httptest.NewRecorder()
+	router.ServeHTTP(recPlain, reqPlain)
+	if recPlain.Code != http.StatusOK {
+		t.Fatalf("GET %s (plain) status = %d, want 200", httpLink, recPlain.Code)
+	}
+	if recPlain.Header().Get("Content-Encoding") != "" || recPlain.Header().Get("Cache-Control") != "no-store" || recPlain.Header().Get("Vary") != "Accept-Encoding" {
+		t.Errorf("unexpected headers (plain): %v", recPlain.Header())
+	}
+	if !bytes.Equal(recPlain.Body.Bytes(), zstPayload) {
+		t.Errorf("HTTP GET (plain) body mismatch: got=%q want=%q", recPlain.Body.Bytes(), zstPayload)
+	}
+
+	// GET with Accept-Encoding: zstd serves raw compressed payload
 	req := httptest.NewRequest(http.MethodGet, httpLink, nil)
+	req.Header.Set("Accept-Encoding", "gzip, zstd")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET %s status = %d, want 200", httpLink, rec.Code)
 	}
-	if rec.Header().Get("Content-Encoding") != "zstd" {
-		t.Errorf("Content-Encoding = %q, want zstd", rec.Header().Get("Content-Encoding"))
+	if rec.Header().Get("Content-Encoding") != "zstd" || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Vary") != "Accept-Encoding" {
+		t.Errorf("unexpected headers (zstd): %v", rec.Header())
 	}
 	decompressed, err := storage.DecompressZstd(rec.Body.Bytes())
 	if err != nil || !bytes.Equal(decompressed, zstPayload) {

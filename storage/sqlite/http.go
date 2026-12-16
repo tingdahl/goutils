@@ -113,7 +113,10 @@ func HandlerFunc(resolveClient func() *SQLiteStorageClient, routePrefix ...strin
 
 		switch r.Method {
 		case http.MethodGet:
-			data, _, err := client.ReadRawObject(r.Context(), objectKey)
+			isZstd := storage.IsZstdKey(objectKey)
+			supportsZstd := isZstd && strings.Contains(r.Header.Get("Accept-Encoding"), "zstd")
+
+			data, _, storedContentType, err := client.readRawObjectWithContentType(r.Context(), objectKey)
 			if err != nil {
 				if errors.Is(err, ErrInvalidObjectKey) {
 					http.Error(w, err.Error(), http.StatusBadRequest)
@@ -126,9 +129,28 @@ func HandlerFunc(resolveClient func() *SQLiteStorageClient, routePrefix ...strin
 				http.Error(w, "Failed to read object", http.StatusInternalServerError)
 				return
 			}
-			w.Header().Set("Content-Type", storage.ContentTypeFromKey(objectKey))
-			if storage.IsZstdKey(objectKey) {
-				w.Header().Set("Content-Encoding", "zstd")
+			if isZstd && !supportsZstd {
+				decompressed, decErr := storage.DecompressZstd(data)
+				if decErr != nil {
+					http.Error(w, "Failed to read object", http.StatusInternalServerError)
+					return
+				}
+				if decompressed == nil {
+					decompressed = []byte{}
+				}
+				data = decompressed
+			}
+			respContentType := strings.TrimSpace(storedContentType)
+			if respContentType == "" {
+				respContentType = storage.ContentTypeFromKey(objectKey)
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", respContentType)
+			if isZstd {
+				w.Header().Set("Vary", "Accept-Encoding")
+				if supportsZstd {
+					w.Header().Set("Content-Encoding", "zstd")
+				}
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(data)
@@ -145,7 +167,8 @@ func HandlerFunc(resolveClient func() *SQLiteStorageClient, routePrefix ...strin
 				http.Error(w, "Failed to read request body", http.StatusBadRequest)
 				return
 			}
-			if _, err := client.WriteRawObject(r.Context(), objectKey, data); err != nil {
+			contentType := strings.TrimSpace(r.Header.Get("Content-Type"))
+			if _, err := client.writeRawObjectWithContentType(r.Context(), objectKey, data, contentType); err != nil {
 				if errors.Is(err, ErrInvalidObjectKey) {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
