@@ -156,3 +156,78 @@ func TestAcceptTermsHandler(t *testing.T) {
 		t.Errorf("expected 500, got %d", w.Code)
 	}
 }
+
+func TestTermsHandler_NilSafety(t *testing.T) {
+	nilGetter := TermsHandler(nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/legal/terms", nil)
+	w := httptest.NewRecorder()
+	nilGetter.ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 for nil getter, got %d", w.Code)
+	}
+
+	nilValue := TermsHandler(func() *TermsInfoProto { return nil })
+	w = httptest.NewRecorder()
+	nilValue.ServeHTTP(w, req)
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected 500 for nil terms value, got %d", w.Code)
+	}
+}
+
+func TestAcceptTermsHandler_RequiredVersionMaxBodyAndHook(t *testing.T) {
+	store := &mockStore{}
+	hookCalled := false
+	hookUser := ""
+	hookVersion := ""
+
+	handler := AcceptTermsHandler(AcceptTermsOptions{
+		Store: store,
+		GetUserID: func(r *http.Request) (string, bool) {
+			return "user-42", true
+		},
+		RequiredVersion: "2026-12-27",
+		MaxBodyBytes:    64,
+		OnAccepted: func(ctx context.Context, userID, version string, w http.ResponseWriter, r *http.Request) {
+			hookCalled = true
+			hookUser = userID
+			hookVersion = version
+			w.WriteHeader(http.StatusNoContent)
+		},
+	})
+
+	marshalReq := func(version string) []byte {
+		b, _ := proto.Marshal(&AcceptTermsRequestProto{Version: version})
+		return b
+	}
+
+	// 1. Mismatched version -> 400
+	req := httptest.NewRequest(http.MethodPost, "/api/me/terms", bytes.NewReader(marshalReq("2026-01-01")))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("expected 400 for mismatched version, got %d", w.Code)
+	}
+	if hookCalled {
+		t.Errorf("expected OnAccepted not to be called on version mismatch")
+	}
+
+	// 2. Oversized body -> 413
+	huge := bytes.Repeat([]byte("a"), 128)
+	req = httptest.NewRequest(http.MethodPost, "/api/me/terms", bytes.NewReader(huge))
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413 for oversized body, got %d", w.Code)
+	}
+
+	// 3. Matching version -> 204 via OnAccepted hook
+	req = httptest.NewRequest(http.MethodPost, "/api/me/terms", bytes.NewReader(marshalReq("2026-12-27")))
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("expected 204 from OnAccepted hook, got %d", w.Code)
+	}
+	if !hookCalled || hookUser != "user-42" || hookVersion != "2026-12-27" {
+		t.Errorf("unexpected OnAccepted hook state: called=%v user=%q version=%q", hookCalled, hookUser, hookVersion)
+	}
+}
