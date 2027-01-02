@@ -1,8 +1,11 @@
 package users
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -405,5 +408,83 @@ func TestUsersClient_GetUserByIDFresh_MultiPodMutation(t *testing.T) {
 	fresh := pod2Doc.GetUserByIDFresh(ctx, "u-mut")
 	if fresh == nil || fresh.TenantRoles[1001] != 2 || fresh.TcAcceptedVersion != "2026-12-01" {
 		t.Fatalf("expected GetUserByIDFresh to reflect role & T&C updates, got: %+v", fresh)
+	}
+}
+
+func TestIsSiteAdmin_DualSyntax(t *testing.T) {
+	t.Setenv(EnvSiteAdmins, "label@example.com/google:sub-123,bare@example.com")
+
+	var logBuf bytes.Buffer
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+	// 1. Pinned match succeeds even if email differs
+	pinnedMatch := &UserProtoRow{
+		Id:         "u-pinned",
+		Email:      "different-label@example.com",
+		Identities: map[string]string{"google": "sub-123"},
+	}
+	if !IsSiteAdmin(pinnedMatch) {
+		t.Errorf("expected labelled subject match to be authoritative regardless of email label")
+	}
+
+	// 2. Spoofed email with wrong sub must NOT match pinned entry
+	spoofEmailWrongSub := &UserProtoRow{
+		Id:         "u-spoof",
+		Email:      "label@example.com",
+		Identities: map[string]string{"google": "wrong-sub"},
+	}
+	if IsSiteAdmin(spoofEmailWrongSub) {
+		t.Errorf("expected pinned email/provider:sub entry NOT to match by email alone when sub differs")
+	}
+
+	// 3. Placeholder user with empty identities is never site admin
+	placeholder := &UserProtoRow{
+		Id:    "u-placeholder",
+		Email: "bare@example.com",
+	}
+	if IsSiteAdmin(placeholder) {
+		t.Errorf("expected placeholder user with no linked identities NOT to be site admin")
+	}
+
+	// 4. Bare email match succeeds when user has linked identity and logs WARN with recommended_entry
+	logBuf.Reset()
+	bareMatch := &UserProtoRow{
+		Id:         "u-bare",
+		Email:      "bare@example.com",
+		Identities: map[string]string{"google": "sub-bare"},
+	}
+	if !IsSiteAdmin(bareMatch) {
+		t.Errorf("expected bare email SITE_ADMINS entry to match authoritatively")
+	}
+	logOut := logBuf.String()
+	if !strings.Contains(logOut, "level=WARN") || !strings.Contains(logOut, "bare@example.com/google:sub-bare") {
+		t.Errorf("expected WARN log containing recommended_entry bare@example.com/google:sub-bare, got: %s", logOut)
+	}
+
+	// 5. IsIdentitySiteAdmin matches pinned and bare entries
+	if !IsIdentitySiteAdmin("google", "sub-123", "other@example.com") {
+		t.Errorf("expected IsIdentitySiteAdmin to match pinned provider:sub")
+	}
+	if IsIdentitySiteAdmin("google", "wrong-sub", "label@example.com") {
+		t.Errorf("expected IsIdentitySiteAdmin NOT to match pinned entry by email only")
+	}
+	if !IsIdentitySiteAdmin("microsoft", "tid:oid", "bare@example.com") {
+		t.Errorf("expected IsIdentitySiteAdmin to match bare email entry")
+	}
+
+	// 6. WarnUnpinnedSiteAdmins warns on bare entry and stays silent when all entries are pinned
+	logBuf.Reset()
+	WarnUnpinnedSiteAdmins(context.Background())
+	if !strings.Contains(logBuf.String(), "level=WARN") || !strings.Contains(logBuf.String(), "bare@example.com") {
+		t.Errorf("expected WarnUnpinnedSiteAdmins to warn about bare@example.com, got: %s", logBuf.String())
+	}
+
+	t.Setenv(EnvSiteAdmins, "label@example.com/google:sub-123,ms@example.com/microsoft:tid-1:oid-2")
+	logBuf.Reset()
+	WarnUnpinnedSiteAdmins(context.Background())
+	if logBuf.Len() != 0 {
+		t.Errorf("expected no warnings when all SITE_ADMINS entries are pinned, got: %s", logBuf.String())
 	}
 }

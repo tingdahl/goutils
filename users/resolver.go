@@ -33,40 +33,146 @@ func GetUser(ctx context.Context) (*UserProtoRow, bool) {
 	return nil, false
 }
 
-// IsSiteAdmin checks if the user's email or ID is configured as a site administrator in SITE_ADMINS.
-// The user must also have at least one linked OIDC identity.
-func IsSiteAdmin(u *UserProtoRow) bool {
-	if u == nil || !u.HasLinkedIdentity() {
-		return false
+// Environment variable keys for site administration and signup policy.
+const (
+	EnvSiteAdmins        = "SITE_ADMINS"
+	EnvAllowPublicSignup = "ALLOW_PUBLIC_SIGNUP"
+)
+
+// ParseSiteAdminEntry parses either "<email>/<provider>:<sub>" or bare "<email>".
+func ParseSiteAdminEntry(entry string) (emailLabel, provider, sub string, hasSub bool) {
+	slashIdx := strings.IndexByte(entry, '/')
+	if slashIdx < 0 {
+		return entry, "", "", false
 	}
-	return IsEmailSiteAdmin(u.Email) || IsEmailSiteAdmin(u.Id)
+	emailLabel = strings.TrimSpace(entry[:slashIdx])
+	rest := strings.TrimSpace(entry[slashIdx+1:])
+	colonIdx := strings.IndexByte(rest, ':')
+	if colonIdx <= 0 || colonIdx+1 >= len(rest) {
+		return entry, "", "", false
+	}
+	provider = strings.ToLower(strings.TrimSpace(rest[:colonIdx]))
+	sub = strings.TrimSpace(rest[colonIdx+1:])
+	return emailLabel, provider, sub, true
 }
 
-// IsEmailSiteAdmin checks if the given email or identifier is configured in SITE_ADMINS.
-func IsEmailSiteAdmin(emailOrID string) bool {
-	emailOrID = strings.Trim(strings.TrimSpace(emailOrID), "\"'`")
-	if emailOrID == "" {
+// WarnUnpinnedSiteAdmins logs a warning for every SITE_ADMINS entry that is not pinned to an OIDC subject.
+func WarnUnpinnedSiteAdmins(ctx context.Context) {
+	adminsRaw := config.Config().GetConfigString(EnvSiteAdmins)
+	if adminsRaw == "" {
+		return
+	}
+	for _, rawEntry := range strings.Split(adminsRaw, ",") {
+		entry := strings.Trim(strings.TrimSpace(rawEntry), "\"'`")
+		if entry == "" {
+			continue
+		}
+		if _, _, _, hasSub := ParseSiteAdminEntry(entry); !hasSub {
+			slog.WarnContext(ctx, "SITE_ADMINS contains unpinned entry; upgrade to <email>/<provider>:<sub> once the user has logged in",
+				"entry", entry,
+			)
+		}
+	}
+}
+
+// IsSiteAdminMatch checks if a user (with linked OIDC identities) matches SITE_ADMINS.
+// Entries support two formats:
+//   - "user@example.com/<provider>:<sub>": matches authoritatively by linked OIDC provider & subject
+//     (the email prefix serves as a human-readable operator label).
+//   - "user@example.com": matches authoritatively by email (or user ID) and logs a warning with a
+//     recommended "<email>/<provider>:<sub>" entry.
+//
+// The user must have at least one non-empty linked OIDC identity.
+func IsSiteAdminMatch(userID, email string, identities map[string]string) bool {
+	hasLinked := false
+	for _, sub := range identities {
+		if sub != "" {
+			hasLinked = true
+			break
+		}
+	}
+	if !hasLinked {
 		return false
 	}
-	adminsRaw := config.Config().GetConfigString("SITE_ADMINS")
+	adminsRaw := config.Config().GetConfigString(EnvSiteAdmins)
 	if adminsRaw == "" {
 		return false
 	}
-	for _, admin := range strings.Split(adminsRaw, ",") {
-		admin = strings.Trim(strings.TrimSpace(admin), "\"'`")
-		if admin == "" {
+	for _, rawEntry := range strings.Split(adminsRaw, ",") {
+		entry := strings.Trim(strings.TrimSpace(rawEntry), "\"'`")
+		if entry == "" {
 			continue
 		}
-		if strings.EqualFold(emailOrID, admin) {
+		if _, provider, sub, hasSub := ParseSiteAdminEntry(entry); hasSub {
+			if existingSub, ok := identities[provider]; ok && existingSub == sub && sub != "" {
+				return true
+			}
+			continue
+		}
+		if (email != "" && strings.EqualFold(email, entry)) || (userID != "" && strings.EqualFold(userID, entry)) {
+			providers := make([]string, 0, len(identities))
+			for prov, sub := range identities {
+				if sub != "" {
+					providers = append(providers, prov)
+				}
+			}
+			sort.Strings(providers)
+			if len(providers) > 0 {
+				prov := providers[0]
+				sub := identities[prov]
+				slog.Warn("SITE_ADMINS matched by email only; upgrade entry to pin immutable OIDC subject",
+					"email", email,
+					"recommended_entry", fmt.Sprintf("%s/%s:%s", email, prov, sub),
+				)
+			}
 			return true
 		}
 	}
 	return false
 }
 
+// IsSiteAdmin checks if the user's identity, email, or ID is configured as a site administrator in SITE_ADMINS.
+// The user must also have at least one linked OIDC identity.
+func IsSiteAdmin(u *UserProtoRow) bool {
+	if u == nil || !u.HasLinkedIdentity() {
+		return false
+	}
+	return IsSiteAdminMatch(u.Id, u.Email, u.Identities)
+}
+
+// IsIdentitySiteAdmin checks whether an incoming OIDC login identity is listed in SITE_ADMINS.
+func IsIdentitySiteAdmin(providerID, subject, email string) bool {
+	adminsRaw := config.Config().GetConfigString(EnvSiteAdmins)
+	if adminsRaw == "" {
+		return false
+	}
+	providerNorm := strings.ToLower(strings.TrimSpace(providerID))
+	for _, rawEntry := range strings.Split(adminsRaw, ",") {
+		entry := strings.Trim(strings.TrimSpace(rawEntry), "\"'`")
+		if entry == "" {
+			continue
+		}
+		if _, entryProv, entrySub, hasSub := ParseSiteAdminEntry(entry); hasSub {
+			if providerNorm != "" && providerNorm == entryProv && subject != "" && subject == entrySub {
+				return true
+			}
+			continue
+		}
+		if email != "" && strings.EqualFold(email, entry) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsEmailSiteAdmin checks if the given email or identifier is configured as a bare SITE_ADMINS entry.
+func IsEmailSiteAdmin(emailOrID string) bool {
+	return IsIdentitySiteAdmin("", "", strings.Trim(strings.TrimSpace(emailOrID), "\"'`"))
+}
+
 // IsPublicSignupAllowed checks if public signup is permitted via ALLOW_PUBLIC_SIGNUP (defaults to false).
 func IsPublicSignupAllowed() bool {
-	val := config.Config().GetConfigString("ALLOW_PUBLIC_SIGNUP")
+	val := config.Config().GetConfigString(EnvAllowPublicSignup)
 	val = strings.Trim(strings.TrimSpace(strings.ToLower(val)), "\"'`")
 	return val == "true" || val == "1" || val == "yes"
 }
@@ -212,7 +318,7 @@ func (r *IdentityResolver) ResolveIdentityAllowingSignup(ctx context.Context, id
 	if r.IsSiteAdminFn != nil {
 		isSiteAdmin = r.IsSiteAdminFn(email)
 	} else {
-		isSiteAdmin = IsEmailSiteAdmin(email)
+		isSiteAdmin = IsIdentitySiteAdmin(providerID, subject, email)
 	}
 
 	publicSignup := false
