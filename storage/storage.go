@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"sort"
 	"strings"
@@ -132,6 +133,11 @@ func CheckHealth(ctx context.Context) error {
 	}
 	if client == nil {
 		return errors.New("storage client is nil")
+	}
+	if closer, ok := client.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
+			return fmt.Errorf("failed to close storage client: %w", err)
+		}
 	}
 	return nil
 }

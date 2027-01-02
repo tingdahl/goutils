@@ -49,8 +49,14 @@ func Init() error {
 	if strings.TrimSpace(config.GetSQLiteStoragePath()) == "" {
 		return fmt.Errorf("sqlite: %s environment variable must be configured", EnvSQLiteStoragePath)
 	}
-	if _, err := NewSQLiteStorageClient(nil); err != nil {
+	client, err := NewSQLiteStorageClient(nil)
+	if err != nil {
 		return err
+	}
+	if sc, ok := client.(*SQLiteStorageClient); ok {
+		if err := sc.Close(); err != nil {
+			return err
+		}
 	}
 	storage.SetStorageConstructor(NewSQLiteStorageClient)
 	return nil
@@ -115,12 +121,12 @@ func openPooledDB(absPath string) (*sql.DB, error) {
 	return db, nil
 }
 
-func releasePooledDB(absPath string) error {
+func releasePooledDB(absPath string, db *sql.DB) error {
 	dbPoolMu.Lock()
 	defer dbPoolMu.Unlock()
 
 	entry, ok := dbPool[absPath]
-	if !ok {
+	if !ok || entry.db != db {
 		return nil
 	}
 	entry.refs--
@@ -249,7 +255,7 @@ func (c *SQLiteStorageClient) Close() error {
 		return nil
 	}
 	c.closed = true
-	return releasePooledDB(c.dbPath)
+	return releasePooledDB(c.dbPath, c.db)
 }
 
 func validateObjectKey(object string) error {

@@ -29,10 +29,21 @@ func TestInitAndDriverRegistration(t *testing.T) {
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "test.kvittoburken")
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		t.Fatalf("filepath.Abs(%q) failed: %v", dbPath, err)
+	}
 	t.Setenv(EnvSQLiteStoragePath, dbPath)
 	t.Setenv("STORAGE_PROVIDER", DriverName)
 	if err := storage.InitFromEnv(); err != nil {
 		t.Fatalf("storage.InitFromEnv() failed: %v", err)
+	}
+
+	dbPoolMu.Lock()
+	_, leaked := dbPool[absPath]
+	dbPoolMu.Unlock()
+	if leaked {
+		t.Fatalf("expected Init() to release its validation handle for %s", absPath)
 	}
 
 	client, err := storage.NewStorageClient()
@@ -41,6 +52,27 @@ func TestInitAndDriverRegistration(t *testing.T) {
 	}
 	sc := client.(*SQLiteStorageClient)
 	t.Cleanup(func() { _ = sc.Close() })
+
+	dbPoolMu.Lock()
+	entry, ok := dbPool[absPath]
+	refs := 0
+	if ok {
+		refs = entry.refs
+	}
+	dbPoolMu.Unlock()
+	if !ok || refs != 1 {
+		t.Fatalf("expected dbPool[%s] to have refs=1 after NewStorageClient, got ok=%v refs=%d", absPath, ok, refs)
+	}
+
+	if err := sc.Close(); err != nil {
+		t.Fatalf("sc.Close() failed: %v", err)
+	}
+	dbPoolMu.Lock()
+	_, stillOpen := dbPool[absPath]
+	dbPoolMu.Unlock()
+	if stillOpen {
+		t.Fatalf("expected dbPool[%s] to be removed after sc.Close()", absPath)
+	}
 }
 
 func TestSQLiteStorageClient_CRUDRevisionAndSingleFile(t *testing.T) {
@@ -352,9 +384,8 @@ func TestSQLiteStorageClient_ClosePath(t *testing.T) {
 	if err := os.Remove(dbPath); err != nil {
 		t.Fatalf("os.Remove after ClosePath failed: %v", err)
 	}
-	// Closing stale references remains safe
+	// Closing stale references before reopening remains safe
 	_ = c1.(*SQLiteStorageClient).Close()
-	_ = c2.(*SQLiteStorageClient).Close()
 
 	// Reopening the path creates a fresh database cleanly
 	c3, err := NewSQLiteStorageClient(map[string]string{config.EnvSQLiteStoragePath: dbPath})
@@ -362,7 +393,18 @@ func TestSQLiteStorageClient_ClosePath(t *testing.T) {
 		t.Fatalf("NewSQLiteStorageClient(c3) after ClosePath failed: %v", err)
 	}
 	t.Cleanup(func() { _ = c3.(*SQLiteStorageClient).Close() })
+
+	// Closing a stale reference after reopening must not affect the new pool entry
+	_ = c2.(*SQLiteStorageClient).Close()
+
 	if _, _, err := c3.ReadRawObject(ctx, "hello.txt"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected os.ErrNotExist in reopened DB, got %v", err)
+	}
+	if _, err := c3.WriteRawObject(ctx, "reopened.txt", []byte("ok")); err != nil {
+		t.Fatalf("WriteRawObject on reopened DB after stale close failed: %v", err)
+	}
+	data, _, err := c3.ReadRawObject(ctx, "reopened.txt")
+	if err != nil || string(data) != "ok" {
+		t.Fatalf("ReadRawObject on reopened DB = (%q, %v), want (\"ok\", nil)", string(data), err)
 	}
 }
